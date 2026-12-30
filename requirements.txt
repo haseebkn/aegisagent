@@ -4,7 +4,7 @@
 # emitted InconsistentVersionWarning -- a silent correctness risk at scoring time.
 pandas==2.2.3
 numpy==2.2.6
-scikit-learn==1.5.2
+scikit-learn==1.10.0
 scipy==1.14.1
 xgboost==3.2.0
 joblib==1.4.2
