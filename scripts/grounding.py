@@ -19,11 +19,37 @@ The output is advisory and structured. Nothing here decides on its own to discar
 report -- see `docs/str-narrative-design.md` for why that matters.
 """
 import re
-from datetime import datetime
 from dataclasses import dataclass, field
+from datetime import datetime
+
+from scripts.privacy import narrative_merchant
 
 # Quantities in prose: 1,234.56 / $7,500.00 / 84.8% / -85.7476
-_NUMBER_RE = re.compile(r"-?\$?\d[\d,]*(?:\.\d+)?%?")
+_NUMBER_RE = re.compile(r"-?\$?\d+(?:,\d{3})*(?:\.\d+)?%?")
+
+# Sparkov transaction hashes and the IDs used by the fixture generator.
+_REFERENCE_RE = re.compile(r"\b(?:[a-f0-9]{32}|[te]\d{8}|Merchant_\d+)\b", re.IGNORECASE)
+
+# English month names in the drafting prompt should work regardless of host locale.
+_MONTHS = {
+    alias: number
+    for number, name in enumerate(
+        "january february march april may june july august september october november december".split(),
+        start=1,
+    )
+    for alias in (name, name[:3])
+}
+_MONTHS["sept"] = 9
+_MONTH = rf"(?:{'|'.join(_MONTHS)})\.?"
+_DAY = r"\d{1,2}(?:st|nd|rd|th)?"
+_ISO_DATE = r"\d{4}-\d{2}-\d{2}"
+_DATE_RE = re.compile(
+    rf"\b(?:{_ISO_DATE}|(?:{_MONTH}\s+{_DAY}|{_DAY}\s+{_MONTH}),?\s+\d{{4}})\b",
+    re.IGNORECASE | re.ASCII,
+)
+_TIME_RE = re.compile(
+    r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AP])\.?M\.?|Z)?(?!\w)", re.IGNORECASE
+)
 
 # Small integers used for list numbering, and constants that name the windows and
 # frameworks this report is built on (24h, 7d, 5W+H). Matching these against the
@@ -117,14 +143,16 @@ def allowed_values(txn, p_m2, p_m3, p_m4, meta_score):
 
     # Model outputs, as probabilities and as percentages.
     for score in (p_m2, p_m3, p_m4, meta_score):
+        if score is None:
+            continue
         add(score)
         add(score * 100)
 
-    # Risk encodings are far more likely to be quoted as percentages.
-    for f in ('category_risk',):
-        v = txn.get(f)
-        if v is not None:
-            add(float(v) * 100)
+    # The prompt renders category risk to six places, unlike the four-place scores.
+    risk = txn.get("category_risk")
+    if risk is not None:
+        vals.add(round(float(risk), 6))
+        add(float(risk) * 100)
 
     # Ratios a narrative may legitimately derive from two supplied figures.
     amt, mean_amt = txn.get('amt'), txn.get('card_mean_amt')
@@ -137,11 +165,54 @@ def allowed_values(txn, p_m2, p_m3, p_m4, meta_score):
     return vals
 
 
-def _is_grounded(value, allowed, rel_tol=0, abs_tol=1e-6):
-    for a in allowed:
-        if abs(value - a) <= max(abs_tol, abs(a) * rel_tol):
-            return True
-    return False
+def _check_references(text, txn, report):
+    # Remove only complete, literal references. A digit inside a name must not
+    # become an allowed quantity elsewhere, and figures like 765km still count.
+    reference = txn.get("trans_num")
+    if isinstance(reference, str) and reference.strip():
+        text = re.sub(rf"(?<![\w$]){re.escape(reference)}(?!\w|%|[.,]\d)", " ", text)
+    merchant = txn.get("merchant")
+    if isinstance(merchant, str):
+        # A direct caller may supply the original row instead of the projection.
+        name = narrative_merchant(merchant)
+        if re.search(r"\d|\bfraud_", name, re.IGNORECASE):
+            text = re.sub(rf"(?<![\w$]){re.escape(name)}(?!\w|%|[.,]\d)", " ", text)
+    if re.search(r"\bfraud_", text, re.IGNORECASE):
+        report.unavailable_claims.append((
+            "merchant prefix", "a dataset marker does not provide evidence of merchant risk",
+        ))
+    if _REFERENCE_RE.search(text):
+        report.unavailable_claims.append((
+            "transaction or merchant identifier", "the identifier differs from the supplied record",
+        ))
+        text = _REFERENCE_RE.sub(" ", text)
+    return text
+
+
+def _matches_date(match, timestamp):
+    token = match[0]
+    if "-" in token:
+        return token == timestamp.date().isoformat()
+    first, second, year = token.lower().replace(".", "").replace(",", "").split()
+    month, day = (second, first) if first[0].isdigit() else (first, second)
+    day = re.sub(r"(?:st|nd|rd|th)$", "", day)
+    return (
+        int(year) == timestamp.year and _MONTHS[month] == timestamp.month
+        and int(day) == timestamp.day
+    )
+
+
+def _matches_time(match, timestamp):
+    hour, minute, second, period = match.groups()
+    hour = int(hour)
+    if period:
+        if not 1 <= hour <= 12:
+            return False
+        hour = hour % 12 + (12 if period.upper() == "P" else 0)
+    return (
+        hour == timestamp.hour and int(minute) == timestamp.minute
+        and (second is None or int(second) == timestamp.second)
+    )
 
 
 def check_narrative(narrative, txn, p_m2, p_m3, p_m4, meta_score):
@@ -151,47 +222,36 @@ def check_narrative(narrative, txn, p_m2, p_m3, p_m4, meta_score):
         report.unavailable_claims.append(("empty narrative", "no draft content was supplied"))
         return report
     allowed = allowed_values(txn, p_m2, p_m3, p_m4, meta_score)
+    scrubbed = _check_references(narrative, txn, report)
 
     # Ignore numbers inside legal citations, which name statutes rather than facts.
-    scrubbed = re.sub(r"(section|s\.|subsection|part|paragraph)\s*[\d.()]+",
-                      " ", narrative, flags=re.IGNORECASE)
+    scrubbed = re.sub(r"\b(section|s\.|subsection|part|paragraph)\s*[\d.()]+",
+                      " ", scrubbed, flags=re.IGNORECASE)
     scrubbed = re.sub(r"\bPCMLTFA[\s,]*[\d.()]*", " PCMLTFA ", scrubbed, flags=re.IGNORECASE)
 
     # Match ordered dates and times, including the correct AM/PM period. A set of
     # timestamp components falsely accepted swapped month/day and morning/night.
-    datetime_pattern = r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?\b"
+    scrubbed = re.sub(rf"(?<={_ISO_DATE})T(?=\d{{2}}:)", " ", scrubbed)
     try:
         timestamp = datetime.fromisoformat(str(txn.get("trans_date_trans_time", "")))
     except ValueError:
         timestamp = None
-    for match in re.findall(datetime_pattern, scrubbed, re.IGNORECASE):
-        grounded = False
-        if timestamp is not None:
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", match):
-                grounded = match == timestamp.date().isoformat()
+    for pattern, matches in ((_DATE_RE, _matches_date), (_TIME_RE, _matches_time)):
+        for match in pattern.finditer(scrubbed):
+            if timestamp is not None and matches(match, timestamp):
+                report.grounded.append(match[0])
             else:
-                clock = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AP]M))?", match, re.IGNORECASE)
-                hour, minute = int(clock[1]), int(clock[2])
-                period = clock[4]
-                valid_hour = 1 <= hour <= 12 if period else 0 <= hour <= 23
-                if period:
-                    hour = hour % 12 + (12 if period.upper() == "PM" else 0)
-                grounded = (
-                    valid_hour and hour == timestamp.hour and minute == timestamp.minute
-                    and (clock[3] is None or int(clock[3]) == timestamp.second)
-                )
-        if grounded:
-            report.grounded.append(match)
-        else:
-            report.ungrounded.append(match)
-    scrubbed = re.sub(datetime_pattern, " ", scrubbed, flags=re.IGNORECASE)
+                report.ungrounded.append(match[0])
+        scrubbed = pattern.sub(" ", scrubbed)
     scrubbed = _STRUCTURAL_PATTERN.sub(" ", scrubbed)
 
     for token in _NUMBER_RE.findall(scrubbed):
         value = _parse(token)
         if value is None:
             continue
-        if _is_grounded(value, allowed):
+        # The allowlist already includes the permitted rounded values. A tolerance
+        # of 1e-6 would also admit a different last digit of a six-place risk.
+        if value in allowed:
             report.grounded.append(token)
         else:
             report.ungrounded.append(token)

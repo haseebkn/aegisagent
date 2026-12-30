@@ -29,6 +29,7 @@ COPY --chown=aegis:aegis .streamlit/ ./.streamlit/
 COPY --chown=aegis:aegis models/ ./models/
 COPY --chown=aegis:aegis macros/ ./macros/
 COPY --chown=aegis:aegis scripts/ ./scripts/
+COPY --chown=aegis:aegis reports/challenger_benchmark.json ./reports/
 COPY --chown=aegis:aegis tests/ ./tests/
 COPY --chown=aegis:aegis models_artifacts/ ./models_artifacts/
 

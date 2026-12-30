@@ -6,12 +6,10 @@ import argparse
 import json
 
 from scripts.config import ARTIFACTS_DIR, MODEL_REGISTRY_PATH, version_directory
-from scripts.model_comparison import write_report
 from scripts.model_registry import (
-    evaluate_registered_comparison,
+    compare_and_record,
     load_registry,
     promote_candidate,
-    record_comparison,
     rollback_champion,
 )
 from scripts.security import (
@@ -29,13 +27,14 @@ def _principal(permission: Permission):
 
 def compare(args):
     identity = _principal(Permission.COMPARE_MODELS)
-    report = evaluate_registered_comparison(
+    report = compare_and_record(
         args.candidate,
+        principal=identity,
+        artifacts_dir=ARTIFACTS_DIR,
+        registry_path=MODEL_REGISTRY_PATH,
         bootstrap_samples=args.bootstrap_samples,
     )
     destination = version_directory(ARTIFACTS_DIR, args.candidate) / "promotion_report.json"
-    write_report(destination, report)
-    record_comparison(destination, principal=identity)
     print(json.dumps(report, indent=2))
     print(f"Promotion report: {destination}")
 

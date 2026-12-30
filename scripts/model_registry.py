@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from scripts.config import ARTIFACTS_DIR, DB_PATH, MODEL_REGISTRY_PATH, version_directory
-from scripts.model_comparison import PROMOTION_POLICY, build_comparison
+from scripts.model_comparison import (
+    PROMOTION_POLICY, build_comparison, development_diagnostics, promotion_gates, write_report,
+)
 from scripts.security import Permission, SecurityPrincipal, require_permission
 
 REQUIRED_ARTIFACTS = (
@@ -27,6 +29,7 @@ REQUIRED_ARTIFACTS = (
     "meta_threshold.txt",
     "training_metrics.json",
 )
+SINGLE_ARTIFACTS = ("detector.joblib", "meta_threshold.txt", "training_metrics.json")
 
 
 class RegistryError(RuntimeError):
@@ -45,14 +48,24 @@ def sha256_file(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+def artifact_files(root: Path) -> tuple[str, ...]:
+    detector = root / "detector.joblib"
+    if detector.exists() or detector.is_symlink():
+        if any((root / name).exists() for name in REQUIRED_ARTIFACTS if name.endswith(".joblib")):
+            raise RegistryError("Model version mixes standalone and ensemble artifacts")
+        return SINGLE_ARTIFACTS
+    return REQUIRED_ARTIFACTS
+
+
 def artifact_manifest(version_dir: str | Path) -> dict[str, str]:
     root = Path(version_dir)
-    if root.is_symlink() or any((root / name).is_symlink() for name in REQUIRED_ARTIFACTS):
+    files = artifact_files(root)
+    if root.is_symlink() or any((root / name).is_symlink() for name in files):
         raise RegistryError("Model artifacts must be regular files, not symbolic links")
-    missing = [name for name in REQUIRED_ARTIFACTS if not (root / name).is_file()]
+    missing = [name for name in files if not (root / name).is_file()]
     if missing:
         raise RegistryError(f"Model version {root.name} is incomplete: missing {missing}")
-    return {name: sha256_file(root / name) for name in REQUIRED_ARTIFACTS}
+    return {name: sha256_file(root / name) for name in files}
 
 
 def manifest_digest(manifest: dict[str, str]) -> str:
@@ -272,7 +285,9 @@ def register_version(
     }
     if status == "champion":
         registry["champion"] = version
-        atomic_pointer(root, version)
+        pointer = root / "latest_version.txt"
+        if not pointer.is_file() or pointer.read_text(encoding="utf-8").strip() != version:
+            atomic_pointer(root, version)
     append_event(
         registry,
         "version_registered",
@@ -302,6 +317,28 @@ def import_existing_champion(
     )
 
 
+def development_evidence(db_path=None):
+    """Return only scored inputs, identifiers and outcomes for the development role."""
+    import duckdb
+    import pandas as pd
+
+    from scripts.inference_engine import SCORED_FEATURES
+
+    columns = ["trans_num", "trans_date_trans_time", "is_fraud", *SCORED_FEATURES]
+    with duckdb.connect(str(db_path or DB_PATH), read_only=True) as con:
+        frame = con.execute(
+            f"""SELECT {', '.join(columns)} FROM fct_fraud_features
+                WHERE evaluation_role = 'development_holdout'
+                ORDER BY trans_date_trans_time, trans_num"""
+        ).df()
+    if frame.empty or frame["is_fraud"].nunique() != 2:
+        raise RegistryError("Development holdout must contain both outcome classes")
+    if frame["trans_num"].duplicated().any():
+        raise RegistryError("Development holdout contains duplicate transaction identifiers")
+    digest = hashlib.sha256(pd.util.hash_pandas_object(frame, index=False).values.tobytes()).hexdigest()
+    return frame, digest
+
+
 def evaluate_registered_comparison(
     candidate_version: str,
     *,
@@ -311,10 +348,7 @@ def evaluate_registered_comparison(
     bootstrap_samples: int = 500,
 ) -> dict[str, Any]:
     """Reproduce evidence using actual registered models and the local holdout."""
-    import duckdb
-    import pandas as pd
-
-    from scripts.inference_engine import SCORED_FEATURES, load_models, run_inference
+    from scripts.inference_engine import load_models, run_inference
 
     if type(bootstrap_samples) is not int or not 100 <= bootstrap_samples <= 5000:
         raise RegistryError("Governed comparison requires 100 to 5000 bootstrap samples")
@@ -326,20 +360,12 @@ def evaluate_registered_comparison(
         version: verify_registered_artifacts(registry, artifacts_dir, version)
         for version in (champion, candidate_version)
     }
-    with duckdb.connect(str(db_path or DB_PATH), read_only=True) as con:
-        frame = con.execute(
-            """SELECT * FROM fct_fraud_features
-               WHERE evaluation_role = 'development_holdout'
-               ORDER BY trans_date_trans_time, trans_num"""
-        ).df()
-    if frame.empty or frame["is_fraud"].nunique() != 2:
-        raise RegistryError("Development holdout must contain both outcome classes")
-    if frame["trans_num"].duplicated().any():
-        raise RegistryError("Development holdout contains duplicate transaction identifiers")
+    frame, digest = development_evidence(db_path)
     outputs = {}
     for version, directory in directories.items():
         models = load_models(directory)
         outputs[version] = (run_inference(frame, *models)[0], models[-1])
+        del models
         verify_registered_artifacts(registry, artifacts_dir, version)
     report = build_comparison(
         champion_version=champion,
@@ -354,57 +380,29 @@ def evaluate_registered_comparison(
         candidate_threshold=outputs[candidate_version][1],
         bootstrap_samples=bootstrap_samples,
     )
-    evidence_columns = ["trans_num", "trans_date_trans_time", "is_fraud", *SCORED_FEATURES]
-    report["evaluation_data_sha256"] = hashlib.sha256(
-        pd.util.hash_pandas_object(frame[evidence_columns], index=False).values.tobytes()
-    ).hexdigest()
+    for key, version in (("champion", champion), ("candidate", candidate_version)):
+        scores, threshold = outputs[version]
+        report[key].update(development_diagnostics(frame["is_fraud"], scores, threshold, frame["amt"]))
+    report["evaluation_data_sha256"] = digest
     return report
 
 
-@_serialized
-def record_comparison(
-    report_path: str | Path,
-    *,
-    principal: SecurityPrincipal,
-    artifacts_dir: str | Path = ARTIFACTS_DIR,
-    registry_path: str | Path = MODEL_REGISTRY_PATH,
-    db_path: str | Path | None = None,
-) -> dict[str, Any]:
-    require_permission(principal, Permission.COMPARE_MODELS)
-    report_file = Path(report_path)
-    try:
-        report_bytes = report_file.read_bytes()
-        report = json.loads(report_bytes)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RegistryError("Comparison report cannot be read") from exc
-    if not isinstance(report, dict):
-        raise RegistryError("Comparison report must be an object")
-    registry = load_registry(registry_path)
+def _validate_comparison(registry: dict[str, Any], report: dict[str, Any]) -> None:
     candidate_version = report.get("candidate_version")
-    candidate = registry["versions"].get(candidate_version)
+    candidate = registry["versions"].get(candidate_version) if isinstance(candidate_version, str) else None
     if not candidate or candidate["status"] != "candidate":
         raise RegistryError("Comparison report does not name a registered candidate")
-    if report.get("champion_version") != registry["champion"]:
+    if not registry["champion"] or report.get("champion_version") != registry["champion"]:
         raise RegistryError("Comparison report does not use the current champion")
-    champion = registry["versions"].get(registry["champion"])
-    champion_manifest = manifest_digest(
-        artifact_manifest(version_directory(artifacts_dir, registry["champion"]))
-    )
-    candidate_manifest = manifest_digest(
-        artifact_manifest(version_directory(artifacts_dir, candidate_version))
-    )
-    if not champion or champion_manifest != champion["manifest_sha256"]:
-        raise RegistryError("Champion artifacts changed after registration")
-    if candidate_manifest != candidate["manifest_sha256"]:
-        raise RegistryError("Candidate artifacts changed after registration")
-    if report.get("champion_manifest_sha256") != champion_manifest:
+    champion = registry["versions"][registry["champion"]]
+    if report.get("champion_manifest_sha256") != champion["manifest_sha256"]:
         raise RegistryError("Comparison report uses a different champion manifest")
-    if report.get("candidate_manifest_sha256") != candidate_manifest:
+    if report.get("candidate_manifest_sha256") != candidate["manifest_sha256"]:
         raise RegistryError("Comparison report uses a different candidate manifest")
     if report.get("schema_version") != 1 or report.get("evaluation_role") != "development_holdout":
         raise RegistryError("Comparison report has an unsupported evaluation contract")
     if report.get("policy") != PROMOTION_POLICY:
-        raise RegistryError("Comparison report does not use the approved promotion policy")
+        raise RegistryError("Comparison report does not use the approved promotion policy. Compare again.")
     try:
         champion_metrics = report["champion"]
         candidate_metrics = report["candidate"]
@@ -422,30 +420,9 @@ def record_comparison(
         math.isfinite(value) for value in numeric_values
     ):
         raise RegistryError("Comparison report metrics must be finite numbers")
-    (
-        lower_bound,
-        champion_recall,
-        candidate_recall,
-        champion_brier,
-        candidate_brier,
-        candidate_alerts_per_day,
-    ) = (float(value) for value in numeric_values)
-    expected_gates = {
-        "paired_pr_auc_noninferiority": (
-            lower_bound >= -PROMOTION_POLICY["noninferiority_margin"]
-        ),
-        "recall_noninferiority": (
-            candidate_recall
-            >= champion_recall - PROMOTION_POLICY["recall_tolerance"]
-        ),
-        "calibration_noninferiority": (
-            candidate_brier
-            <= champion_brier + PROMOTION_POLICY["brier_tolerance"]
-        ),
-        "alert_capacity": (
-            candidate_alerts_per_day <= PROMOTION_POLICY["max_alerts_per_day"]
-        ),
-    }
+    if any(not 0 <= metrics["brier"] <= 1 for metrics in (champion_metrics, candidate_metrics)):
+        raise RegistryError("Brier scores must be between zero and one")
+    expected_gates = promotion_gates(champion_metrics, candidate_metrics, numeric_values[0], PROMOTION_POLICY)
     gates = report.get("gates")
     if not isinstance(gates, dict) or any(type(value) is not bool for value in gates.values()):
         raise RegistryError("Comparison gates must be explicit booleans")
@@ -455,29 +432,113 @@ def record_comparison(
         expected_gates.values()
     ):
         raise RegistryError("Comparison eligibility does not match its policy gates")
-    # Gates recomputed from caller-supplied metrics still permit invented evidence.
-    # Independently score the trusted local holdout and require the complete report.
-    verified_report = evaluate_registered_comparison(
+
+
+def _run_comparison(
+    *,
+    principal: SecurityPrincipal,
+    artifacts_dir: str | Path,
+    registry_path: str | Path,
+    db_path: str | Path | None,
+    candidate_version: str | None = None,
+    bootstrap_samples: int = 500,
+    submitted_path: Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Generate the evidence inside the registry, even when verifying an import."""
+    require_permission(principal, Permission.COMPARE_MODELS)
+    if submitted_path is not None:
+        try:
+            original = submitted_path.read_bytes()
+            submitted = json.loads(original)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RegistryError("Comparison report cannot be read") from exc
+        if not isinstance(submitted, dict):
+            raise RegistryError("Comparison report must be an object")
+        _validate_comparison(load_registry(registry_path), submitted)
+        candidate_version = submitted["candidate_version"]
+        bootstrap_samples = submitted.get("bootstrap_samples", 500)
+
+    if not candidate_version:
+        raise RegistryError("Comparison requires a registered candidate")
+    report = evaluate_registered_comparison(
         candidate_version,
         artifacts_dir=artifacts_dir,
         registry_path=registry_path,
         db_path=db_path,
-        bootstrap_samples=report.get("bootstrap_samples", 500),
+        bootstrap_samples=bootstrap_samples,
     )
-    if report != verified_report:
+    if report.get("candidate_version") != candidate_version:
+        raise RegistryError("Comparison report belongs to a different candidate")
+    if submitted_path is not None and submitted != report:
         raise RegistryError("Comparison report does not match independent holdout evaluation")
-    report_hash = hashlib.sha256(report_bytes).hexdigest()
-    candidate["comparison_report_sha256"] = report_hash
-    append_event(
-        registry,
-        "candidate_compared",
-        version=candidate_version,
-        champion=registry["champion"],
-        eligible=report["eligible"],
-        report_sha256=report_hash,
-        identity=principal.audit_metadata(),
+
+    # Evaluation can take minutes. Recheck both versions against the latest state
+    # under the writer lock before publishing any evidence or appending an event.
+    with _registry_lock(registry_path):
+        registry = load_registry(registry_path)
+        _validate_comparison(registry, report)
+        verify_registered_artifacts(registry, artifacts_dir, registry["champion"])
+        directory = verify_registered_artifacts(registry, artifacts_dir, candidate_version)
+        if submitted_path is None:
+            report_hash = write_report(directory / "promotion_report.json", report)
+        else:
+            report_hash = hashlib.sha256(original).hexdigest()
+            try:
+                if sha256_file(submitted_path) != report_hash:
+                    raise RegistryError("Comparison report changed during evaluation")
+            except OSError as exc:
+                raise RegistryError("Comparison report cannot be read") from exc
+        registry["versions"][candidate_version]["comparison_report_sha256"] = report_hash
+        append_event(
+            registry,
+            "candidate_compared",
+            version=candidate_version,
+            champion=registry["champion"],
+            eligible=report["eligible"],
+            report_sha256=report_hash,
+            identity=principal.audit_metadata(),
+        )
+        _atomic_json(Path(registry_path), registry)
+    return report, registry
+
+
+def compare_and_record(
+    candidate_version: str,
+    *,
+    principal: SecurityPrincipal,
+    artifacts_dir: str | Path = ARTIFACTS_DIR,
+    registry_path: str | Path = MODEL_REGISTRY_PATH,
+    db_path: str | Path | None = None,
+    bootstrap_samples: int = 500,
+) -> dict[str, Any]:
+    """Generate and register the same holdout evaluation, returning the report."""
+    report, _ = _run_comparison(
+        principal=principal,
+        candidate_version=candidate_version,
+        artifacts_dir=artifacts_dir,
+        registry_path=registry_path,
+        db_path=db_path,
+        bootstrap_samples=bootstrap_samples,
     )
-    _atomic_json(Path(registry_path), registry)
+    return report
+
+
+def record_comparison(
+    report_path: str | Path,
+    *,
+    principal: SecurityPrincipal,
+    artifacts_dir: str | Path = ARTIFACTS_DIR,
+    registry_path: str | Path = MODEL_REGISTRY_PATH,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Independently verify a caller-supplied report before registering its exact bytes."""
+    _, registry = _run_comparison(
+        principal=principal,
+        submitted_path=Path(report_path),
+        artifacts_dir=artifacts_dir,
+        registry_path=registry_path,
+        db_path=db_path,
+    )
     return registry
 
 
@@ -519,6 +580,8 @@ def promote_candidate(
     report_hash = hashlib.sha256(report_bytes).hexdigest()
     if candidate.get("comparison_report_sha256") != report_hash:
         raise RegistryError("Promotion report changed after its governed comparison")
+    # The exact registered bytes may predate a change to the promotion policy.
+    _validate_comparison(registry, report)
 
     previous = registry["champion"]
     if previous:

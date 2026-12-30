@@ -5,6 +5,14 @@ application factory; `scripts/case_management.py` remains the source of workflow
 authorization, organization-isolation, evidence, and concurrency rules. Streamlit,
 the CLI, and HTTP therefore cannot acquire different regulatory policy by accident.
 
+## Case database lifecycle
+
+Each FastAPI worker initializes the SQLite schema during application startup.
+Streamlit caches the store by database path after its first use. Each operation
+opens its own connection and receives the current caller's identity. If the
+database disappears, readiness returns HTTP 503 and leaves the file missing.
+Restore the case data before restarting the service.
+
 ## Identity boundary
 
 `create_app(principal_resolver=...)` accepts a request-scoped resolver that must return

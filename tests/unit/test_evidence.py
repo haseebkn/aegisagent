@@ -1,5 +1,6 @@
 import base64
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -324,6 +325,45 @@ def test_phase2_database_is_migrated_and_backfilled(tmp_path):
     history = store.history("CASE-OLD")
     assert len(history[0].event_hash) == 64
     assert store.verify_integrity("CASE-OLD")["ok"] is True
+
+
+def test_evidence_uses_the_same_merchant_and_facts_as_generation(active_case):
+    store, case, evidence_store = active_case
+    txn = {
+        "trans_num": case.trans_num, "merchant": "fraud_Merchant_12", "amt": 100.0,
+        "category_risk": 0.00578941, "trans_date_trans_time": "2020-06-21 13:08:46",
+    }
+    path = sar_agent.save_sar_report(
+        txn, 0.1, 0.2, 0.3, case.model_score,
+        "June 21, 2020 at 1:08 p.m. at Merchant_12. Category risk 0.005789.",
+        case_id=case.case_id, model_version=case.model_version,
+        actor="investigator-17", actor_role=ReviewerRole.INVESTIGATOR,
+        expected_case_version=case.version, case_store=store, evidence_store=evidence_store,
+        archive_bucket="",
+    )
+    content = Path(path).read_text(encoding="utf-8")
+    assert "fraud_" not in content
+    assert "Merchant Name:          Merchant_12" in content
+    assert txn["merchant"] == "fraud_Merchant_12"
+    assert store.list_evidence(case.case_id)[0].evidence_type == "narrative_draft"
+    assert store.verify_integrity(case.case_id)["ok"]
+
+
+def test_reintroduced_merchant_marker_is_preserved_only_as_quarantine(active_case):
+    store, case, evidence_store = active_case
+    with pytest.raises(ValueError, match="dataset marker"):
+        sar_agent.save_sar_report(
+            {"trans_num": case.trans_num, "merchant": "fraud_Merchant_12"},
+            0.1, 0.2, 0.3, case.model_score,
+            'The merchant name prefix "fraud_" indicates elevated risk.',
+            case_id=case.case_id, model_version=case.model_version,
+            actor="investigator-17", actor_role=ReviewerRole.INVESTIGATOR,
+            expected_case_version=case.version, case_store=store, evidence_store=evidence_store,
+            archive_bucket="",
+        )
+    evidence, = store.list_evidence(case.case_id)
+    assert evidence.evidence_type == "narrative_quarantine"
+    assert store.verify_integrity(case.case_id)["ok"]
 
 
 @pytest.mark.parametrize("grounded", [True, False])

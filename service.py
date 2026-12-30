@@ -11,6 +11,7 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Query, Request, status
@@ -92,7 +93,15 @@ def create_app(
 ) -> FastAPI:
     """Build the service with injectable identity and persistence boundaries."""
 
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        # Only the store path is shared. Each operation receives its own
+        # identity and opens and closes its own SQLite connection.
+        application.state.case_store = CaseStore(case_db_path)
+        yield
+
     app = FastAPI(
+        lifespan=lifespan,
         title="AegisAgent Case Service",
         version="0.8.0",
         description=(
@@ -102,7 +111,6 @@ def create_app(
     )
     app.state.principal_resolver = principal_resolver or _default_principal
     app.state.verified_adapter_configured = principal_resolver is not None
-    app.state.case_db_path = Path(case_db_path)
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):
@@ -182,8 +190,8 @@ def create_app(
             raise AuthenticationRequired("Development identities are disabled in production")
         return identity
 
-    def store(identity: SecurityPrincipal) -> CaseStore:
-        return CaseStore(app.state.case_db_path, principal=identity)
+    def store() -> CaseStore:
+        return app.state.case_store
 
     def verified_alert_ingestor(
         identity: SecurityPrincipal = Depends(principal),
@@ -199,7 +207,7 @@ def create_app(
     def ready():
         security_ready = auth_mode() is AuthMode.DEVELOPMENT or app.state.verified_adapter_configured
         try:
-            CaseStore(app.state.case_db_path)
+            store().check_ready()
             persistence_ready = True
         except (OSError, sqlite3.Error):
             persistence_ready = False
@@ -221,7 +229,7 @@ def create_app(
         body: AlertCreate,
         identity: SecurityPrincipal = Depends(verified_alert_ingestor),
     ):
-        record = store(identity).create_alert_case(
+        record = store().create_alert_case(
             trans_num=body.trans_num,
             model_score=body.model_score,
             threshold=body.threshold,
@@ -236,12 +244,12 @@ def create_app(
         limit: int = Query(default=100, ge=1, le=200),
         identity: SecurityPrincipal = Depends(principal),
     ):
-        records = store(identity).list_cases(case_status, principal=identity, limit=limit)
+        records = store().list_cases(case_status, principal=identity, limit=limit)
         return {"items": [case_to_dict(item) for item in records], "limit": limit}
 
     @app.get("/v1/cases/{case_id}", tags=["cases"])
     def get_case(case_id: str, identity: SecurityPrincipal = Depends(principal)):
-        return case_to_dict(store(identity).get_case(case_id, principal=identity))
+        return case_to_dict(store().get_case(case_id, principal=identity))
 
     @app.post("/v1/cases/{case_id}/review", tags=["cases"])
     def start_review(
@@ -249,7 +257,7 @@ def create_app(
         body: ReviewStart,
         identity: SecurityPrincipal = Depends(principal),
     ):
-        record = store(identity).start_review(
+        record = store().start_review(
             case_id,
             rationale=body.rationale,
             expected_version=body.expected_version,
@@ -263,7 +271,7 @@ def create_app(
         body: RgsDecision,
         identity: SecurityPrincipal = Depends(principal),
     ):
-        record = store(identity).record_rgs_decision(
+        record = store().record_rgs_decision(
             case_id,
             reached=body.reached,
             rationale=body.rationale,
@@ -274,17 +282,17 @@ def create_app(
 
     @app.get("/v1/cases/{case_id}/history", tags=["cases"])
     def history(case_id: str, identity: SecurityPrincipal = Depends(principal)):
-        events = store(identity).history(case_id, principal=identity)
+        events = store().history(case_id, principal=identity)
         return {"items": [event_to_dict(item) for item in events]}
 
     @app.get("/v1/cases/{case_id}/evidence", tags=["cases"])
     def evidence(case_id: str, identity: SecurityPrincipal = Depends(principal)):
-        items = store(identity).list_evidence(case_id, principal=identity)
+        items = store().list_evidence(case_id, principal=identity)
         return {"items": [evidence_to_dict(item) for item in items]}
 
     @app.get("/v1/cases/{case_id}/integrity", tags=["cases"])
     def integrity(case_id: str, identity: SecurityPrincipal = Depends(principal)):
-        return store(identity).verify_integrity(case_id, principal=identity)
+        return store().verify_integrity(case_id, principal=identity)
 
     return app
 

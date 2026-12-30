@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Initialize the case database at API startup and reuse the store across
+  dashboard reruns. Keep identities request-scoped and readiness checks read-only.
+- Limit Brier-score deterioration to the smaller of 5% of the champion score
+  and 0.0001. Require a fresh comparison when the promotion policy changes.
+- Add `python -m scripts.train_challengers --xgboost-85` with separate
+  chronological windows for Platt calibration and capacity-constrained F1
+  threshold selection. Keep the original paired experiment reproducible.
+- Add 18-feature XGBoost and standalone Model 4 challengers. Compare Platt and
+  isotonic calibration on forward training rows and select thresholds separately.
+- Benchmark the saved champion and both candidates on development data, including
+  paired PR AUC intervals, reliability, alert workload, flagged fraud amounts,
+  batch latency and artifact sizes. Retain manual promotion and rollback.
+- Support both bundle formats in inference, the dashboard, evaluation and
+  narrative evidence. Show individual component scores only for the ensemble.
+- Strip Sparkov's merchant prefix from narrative inputs and new draft metadata.
+  Check transaction references, six-decimal category risk, written dates and
+  dotted AM/PM times without relaxing checks on invented figures.
+- Run each governed CLI comparison once and keep scoring outside the registry
+  write lock. Recheck both models before publishing the report and independently
+  verify externally supplied reports.
 - Replace the 200-row dashboard sample and hand-authored transaction with a queue
   of actual model alerts across the full development window, scored in bounded
   batches and ranked by score without consulting fraud labels or locked data.

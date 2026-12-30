@@ -26,7 +26,7 @@ import duckdb
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from scripts.config import ARTIFACTS_DIR, DB_PATH, resolve_model_dir
+from scripts.config import DB_PATH, resolve_model_dir
 from scripts.evaluation_utils import validate_binary_probabilities
 from scripts.inference_engine import load_models, run_inference
 
@@ -98,7 +98,9 @@ def main():
     finally:
         con.close()
 
-    meta_p, _, _, _, _ = run_inference(df, *load_models(ARTIFACTS_DIR))
+    model_dir = resolve_model_dir()
+    models = load_models(model_dir)
+    meta_p, _, _, _, _ = run_inference(df, *models)
     y = df['is_fraud'].to_numpy()
 
     base_rate = float(y.mean())
@@ -108,7 +110,7 @@ def main():
     ece, mce = ece_mce(rows, len(y))
 
     print("=" * 76)
-    print(f"META-MODEL CALIBRATION  (model {resolve_model_dir().name})")
+    print(f"ALERT SCORE CALIBRATION  (model {model_dir.name})")
     print("=" * 76)
     print(f"Transactions: {len(y):,}   base rate: {base_rate:.5f}\n")
     print(f"  Brier score           {b_model:.6f}")
@@ -132,36 +134,31 @@ def main():
     # score near the floor, so overall calibration is dominated by scores no human
     # will ever read. Report the alerting region separately.
     alert_rows = []
-    thresh_path = resolve_model_dir() / "meta_threshold.txt"
-    if thresh_path.exists():
-        t = float(thresh_path.read_text().strip())
-        above = meta_p >= t
-        if above.sum():
-            a_ece, a_mce = ece_mce(
-                reliability(y[above], meta_p[above], 5, "uniform"), int(above.sum()))
-            print(f"\n{'=' * 76}")
-            print(f"ALERTING REGION (score >= {t:.4f}) -- what an investigator sees")
-            print("=" * 76)
-            print(f"  alerts                {int(above.sum()):,}")
-            print(f"  mean predicted risk   {meta_p[above].mean():.4f}")
-            print(f"  observed fraud rate   {y[above].mean():.4f}")
-            print(f"  gap                   {meta_p[above].mean() - y[above].mean():+.4f}"
-                  f"  ({'overconfident' if meta_p[above].mean() > y[above].mean() else 'underconfident'})")
-            print(f"  ECE within region     {a_ece:.4f}")
+    t = models[-1]
+    above = meta_p >= t
+    if above.any():
+        alert_rows = reliability(y[above], meta_p[above], 5, "uniform")
+        a_ece, _ = ece_mce(alert_rows, int(above.sum()))
+        print(f"\n{'=' * 76}")
+        print(f"ALERTING REGION (score >= {t:.4f}) -- what an investigator sees")
+        print("=" * 76)
+        print(f"  alerts                {int(above.sum()):,}")
+        print(f"  mean predicted risk   {meta_p[above].mean():.4f}")
+        print(f"  observed fraud rate   {y[above].mean():.4f}")
+        print(f"  gap                   {meta_p[above].mean() - y[above].mean():+.4f}"
+              f"  ({'overconfident' if meta_p[above].mean() > y[above].mean() else 'underconfident'})")
+        print(f"  ECE within region     {a_ece:.4f}")
 
-            alert_rows = reliability(y[above], meta_p[above], 5, "uniform")
-            print(f"\n{'range':>22} {'alerts':>9} {'predicted':>11} {'observed':>11} {'gap':>10}")
-            print("-" * 76)
-            for r in alert_rows:
-                rng = f"[{r['lower']:.3f}, {r['upper']:.3f})"
-                print(f"{rng:>22} {r['count']:>9,} {r['mean_predicted']:>11.4f} "
-                      f"{r['observed_rate']:>11.4f} {r['gap']:>+10.4f}")
-            print("\n  A displayed '93% risk' that is fraud 86% of the time is a ranking")
-            print("  presented as a probability. Aggregate ECE hides this completely.")
+        print(f"\n{'range':>22} {'alerts':>9} {'predicted':>11} {'observed':>11} {'gap':>10}")
+        print("-" * 76)
+        for r in alert_rows:
+            rng = f"[{r['lower']:.3f}, {r['upper']:.3f})"
+            print(f"{rng:>22} {r['count']:>9,} {r['mean_predicted']:>11.4f} "
+                  f"{r['observed_rate']:>11.4f} {r['gap']:>+10.4f}")
 
     if args.output:
         with open(args.output, "w") as f:
-            json.dump({"model_version": resolve_model_dir().name,
+            json.dump({"model_version": model_dir.name,
                        "evaluation_role": args.window,
                        "historically_pristine": False,
                        "base_rate": base_rate, "brier": b_model,

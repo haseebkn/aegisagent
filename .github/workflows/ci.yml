@@ -54,7 +54,31 @@ jobs:
         run: pytest tests/unit -v
 
       - name: Reviewer demo from an empty workspace
-        run: python -m scripts.demo
+        run: python -m scripts.demo --output-dir .demo/ci
+
+      - name: Compare both calibrated candidates and smoke-test single-model serving
+        env:
+          AEGIS_RAW_DATA_DIR: .demo/ci/raw
+          DBT_DB_PATH: .demo/ci/demo.duckdb
+          MODELS_ARTIFACTS_DIR: .demo/ci/models_artifacts
+          AEGIS_SECURITY_MODE: development
+          AEGIS_DEV_ROLES: model_governance_reviewer
+          AEGIS_TRAINING_JOBS: "2"
+          PYTHONPATH: .
+        run: |
+          python -m scripts.train_challengers --fast
+          candidates=()
+          for dir in "$MODELS_ARTIFACTS_DIR"/v_*_xgboost "$MODELS_ARTIFACTS_DIR"/v_*_model_4; do
+            version="$(basename "$dir")"
+            candidates+=("$version")
+            python -m scripts.model_ops compare --candidate "$version" --bootstrap-samples 100
+          done
+          python -m scripts.benchmark_challengers --candidates "${candidates[@]}" --runs 2 --output .demo/ci/benchmark.json
+          # This recipe uses a different training window from the paired benchmark.
+          python -m scripts.train_challengers --xgboost-85 --fast
+          python -m scripts.model_ops compare --candidate "$(basename "$MODELS_ARTIFACTS_DIR"/v_*_xgboost85)" --bootstrap-samples 100
+          # Exercise the version directory directly, leaving the demo champion in place.
+          AEGIS_DEV_ROLES=investigator MODELS_ARTIFACTS_DIR="$MODELS_ARTIFACTS_DIR/${candidates[0]}" python tests/smoke_dashboard.py
 
   dependency-audit:
     name: Dependency vulnerability audit

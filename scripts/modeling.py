@@ -57,6 +57,17 @@ def score_ensemble(frame, bundle):
     return meta, p2, p3, p4
 
 
+def velocity_forest(jobs, fast=False):
+    """Use the same Model 4 recipe for the stack and standalone comparison."""
+    return RandomForestClassifier(
+        n_estimators=60 if fast else 300,
+        min_samples_leaf=5,
+        class_weight="balanced_subsample",
+        n_jobs=jobs,
+        random_state=42,
+    )
+
+
 def fit_stacked_ensemble(base_df, blend_df, fast=False):
     """Fit base learners on an earlier window and the stacker on a later window.
 
@@ -102,13 +113,7 @@ def fit_stacked_ensemble(base_df, blend_df, fast=False):
 
     scaler_4 = StandardScaler()
     x4 = scaler_4.fit_transform(base_df[FEAT_M4].values)
-    model_4 = RandomForestClassifier(
-        n_estimators=60 if fast else 300,
-        min_samples_leaf=5,
-        class_weight="balanced_subsample",
-        n_jobs=jobs,
-        random_state=42,
-    )
+    model_4 = velocity_forest(jobs, fast)
     model_4.fit(x4, y_base)
 
     partial = {

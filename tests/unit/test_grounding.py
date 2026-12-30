@@ -4,6 +4,8 @@ The regression cases below are drawn from narratives this pipeline actually
 produced -- both the hallucinations that the old word-blacklist let through, and the
 legitimate phrasings that early versions of the checker wrongly rejected.
 """
+import pytest
+
 from scripts.grounding import check_narrative, correction_prompt
 
 TXN = {
@@ -76,6 +78,69 @@ def test_twelve_hour_clock_rendering_is_grounded():
     # 23:04 legitimately renders as 11:04 PM.
     r = check("The transaction occurred at 11:04 PM.")
     assert r.ok, r.summary()
+
+
+@pytest.mark.parametrize("text", [
+    "June 21, 2020, at 13:08:46 (1:08 p.m., daytime hours).",
+    "Jun. 21, 2020 at 1:08 PM",
+    "21 June 2020 at 1:08:46pm",
+    "2020-06-21T13:08:46",
+])
+def test_draft_timestamp_renderings_are_grounded(text):
+    txn = {**TXN, "trans_date_trans_time": "2020-06-21 13:08:46"}
+    report = check_narrative(text, txn, *SCORES)
+    assert report.ok, report.summary()
+    assert len(report.grounded) >= 2
+
+
+@pytest.mark.parametrize("text", [
+    "July 30, 2020", "June 6, 2020", "June 30, 2021", "31 Jun 2020",
+    "2020-30-06", "11:04 a.m.", "11:04:33 p.m.", "23:04 PM", "23:05",
+    "June 30, 2020 at 11:04 p.m. for $987.65",
+])
+def test_bad_dates_times_and_adjacent_amounts_are_not_grounded(text):
+    assert not check(text).ok
+
+
+def test_dates_require_a_valid_source_timestamp():
+    for source in (None, "not a timestamp"):
+        txn = {**TXN, "trans_date_trans_time": source}
+        report = check_narrative("June 30, 2020 at 11:04 p.m.", txn, *SCORES)
+        assert len(report.ungrounded) == 2
+
+
+@pytest.mark.parametrize("reference,merchant", [
+    ("2da90c7d74bd46a0caf3777415b3ebd3", "Books (Store 42)"),
+    ("e00000083", "Merchant_12"),
+])
+def test_exact_references_and_prompt_precision_do_not_hide_invented_values(reference, merchant):
+    txn = {**TXN, "trans_num": reference, "merchant": merchant, "category_risk": 0.00578941}
+    text = f"Transaction {reference} at {merchant} had category risk 0.005789."
+    report = check_narrative(text, txn, *SCORES)
+    assert report.ok, report.summary()
+    assert "0.005789" in report.grounded
+    for extra in ("$765.43", "0.005790", "0.005799", "765km", "67%", "42"):
+        assert not check_narrative(f"{text} Also {extra}.", txn, *SCORES).ok
+
+
+def test_changed_identifiers_do_not_match_even_when_digits_equal_allowed_quantities():
+    txn = {**TXN, "trans_num": "e00000083", "merchant": "Merchant_12"}
+    for text in ("Transaction e00000006", "Merchant_123", "Transaction " + "f" * 32):
+        assert not check_narrative(text, txn, *SCORES).ok
+
+
+def test_merchant_prefix_is_not_a_risk_signal():
+    report = check('The merchant name prefix "fraud_" indicates elevated risk.')
+    assert not report.ok
+    assert "merchant" in correction_prompt(report).lower()
+    assert check("The fraud score merits further assessment.").ok
+
+
+def test_original_row_and_cleaned_merchant_have_the_same_grounding_result():
+    for merchant in ("fraud_Merchant_12", "Merchant_12"):
+        txn = {**TXN, "merchant": merchant}
+        assert check_narrative("Purchase at Merchant_12.", txn, *SCORES).ok
+        assert not check_narrative("Suspicious name fraud_Merchant_12.", txn, *SCORES).ok
 
 
 def test_statutory_citation_is_not_treated_as_a_claim():

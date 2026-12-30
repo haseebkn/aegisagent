@@ -12,7 +12,7 @@ from scripts.case_management import CaseStore, ReviewerRole
 from scripts.config import COMPLIANCE_LOGS_DIR, EVIDENCE_DIR
 from scripts.evidence import EvidenceStore
 from scripts.grounding import check_narrative, correction_prompt
-from scripts.inference_engine import NoAlertsInSample
+from scripts.inference_engine import NoAlertsInSample, component_scores
 from scripts.pii import mask_pan
 from scripts.privacy import minimize_for_narrative, redact_sensitive_text, safe_error_message
 from scripts.security import SecurityPrincipal
@@ -21,6 +21,18 @@ from scripts.security import AuthenticationRequired, local_development_principal
 BEDROCK_MODEL_ID = os.environ.get(
     "BEDROCK_MODEL_ID", "us.anthropic.claude-haiku-4-5-20251001-v1:0")
 BEDROCK_REGION = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+
+
+def _model_signals(p_m2, p_m3, p_m4, score):
+    if p_m2 is None and p_m3 is None and p_m4 is None:
+        return f"Calibrated single-model score: {score:.4f}"
+    return (
+        f"Model 2 (Geographic) score: {p_m2:.4f}\n"
+        f"Model 3 (Category) score: {p_m3:.4f}\n"
+        f"Model 4 (Velocity) score: {p_m4:.4f}\n"
+        f"Stacked ranking score: {score:.4f}"
+    )
+
 
 def generate_sar_narrative(txn, p_m2, p_m3, p_m4, meta_score, client=None):
     """
@@ -35,14 +47,6 @@ def generate_sar_narrative(txn, p_m2, p_m3, p_m4, meta_score, client=None):
     # cannot enter the external model request accidentally.
     txn = minimize_for_narrative(txn)
 
-    # 1. Voting Breakdown
-    votes = []
-    if p_m2 > 0.5: votes.append("Model 2 (Geographic Focus)")
-    if p_m3 > 0.5: votes.append("Model 3 (Category Focus)")
-    if p_m4 > 0.5: votes.append("Model 4 (Velocity Focus)")
-    voting_str = ", ".join(votes) if votes else "None (flagged by meta-model ensembling)"
-    
-    # 2. System and User Prompt
     system_instruction = (
         "You are assisting a Canadian financial-crime investigator by drafting a 5W+H "
         "investigation narrative from the supplied transaction and model signals. This "
@@ -65,6 +69,10 @@ def generate_sar_narrative(txn, p_m2, p_m3, p_m4, meta_score, client=None):
         "conclusions, and remember that overstating certainty is a defect, not a "
         "virtue. Write plainly and avoid vague hedging, but never claim more than the data "
         "supports.\n"
+        "5. Use the merchant name only for identification. Do not infer risk from its "
+        "spelling or formatting.\n"
+        "6. Describe scores as model signals. Never interpret a score as the chance "
+        "that this particular customer committed fraud.\n"
         "Output exactly the sections WHO, WHAT, WHEN, WHERE, WHY, HOW, with no preamble "
         "or postscript."
     )
@@ -86,12 +94,8 @@ Engineered Signals:
 - Card 7d Transaction Velocity: {txn.get('txns_7d', 0)}
 - Transaction Category Risk: {txn.get('category_risk', 0.0):.6f}
 
-Stacked Ensemble Results:
-- Model 2 (Geographic Focus) Score: {p_m2:.4f}
-- Model 3 (Category Focus) Score: {p_m3:.4f}
-- Model 4 (Velocity Focus) Score: {p_m4:.4f}
-- Stacked Meta-Model Score: {meta_score:.4f}
-- Flagging Models: {voting_str}
+Model signals:
+{_model_signals(p_m2, p_m3, p_m4, meta_score)}
 
 Generate the 5W+H investigation narrative draft now. Use only the figures above. The WHY section may identify observations relevant to an investigator's RGS assessment, but it must not claim that RGS has been reached or that an STR must be filed."""
     
@@ -125,7 +129,9 @@ Generate the 5W+H investigation narrative draft now. Use only the figures above.
                 body=body
             )
             response_body = json.loads(response.get('body').read())
-            narrative = redact_sensitive_text(response_body['content'][0]['text'])
+            narrative = redact_sensitive_text(
+                response_body['content'][0]['text'], transaction_id=txn.get("trans_num")
+            )
             
             # Factual grounding review, not a vocabulary filter. See scripts/grounding.py
             # and docs/str-narrative-design.md.
@@ -205,11 +211,12 @@ def save_sar_report(
         meta_score, case.model_score, rel_tol=0, abs_tol=1e-12
     ):
         raise ValueError("Narrative model version and score must match the case alert")
-    narrative = redact_sensitive_text(narrative)
+    narrative = redact_sensitive_text(narrative, transaction_id=case.trans_num)
     if evidence_store is None:
         evidence_root = EVIDENCE_DIR if output_dir is None else os.path.join(output_dir, "evidence")
         evidence_store = EvidenceStore(evidence_root)
-    report = check_narrative(narrative, txn, p_m2, p_m3, p_m4, meta_score)
+    facts = minimize_for_narrative(txn)
+    report = check_narrative(narrative, facts, p_m2, p_m3, p_m4, meta_score)
     trans_num = txn.get("trans_num", "unknown")
     generated_at = datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -220,7 +227,7 @@ def save_sar_report(
             f"Preserved for human review: {generated_at}\n"
             f"{report.summary()}\n"
             f"Transaction: {trans_num}\n"
-            f"Meta-score: {meta_score:.4f}\n"
+            f"Alert score: {meta_score:.4f}\n"
             f"{'=' * 70}\n{narrative}\n"
         )
     else:
@@ -236,17 +243,14 @@ Case Model Version:     {case.model_version}
 Case Alert Threshold:   {case.threshold:.4f}
 Credit Card (masked):   {mask_pan(txn.get('cc_num'))}
 Transaction Amount:     ${txn.get('amt', 0.0):.2f}
-Merchant Name:          {txn.get('merchant', 'N/A')}
+Merchant Name:          {facts['merchant'] if facts['merchant'] is not None else 'N/A'}
 Merchant Category:      {txn.get('category', 'N/A')}
 Distance from Home:     {txn.get('distance_km', 0.0):.2f} km
 
 GROUNDING REVIEW:       {report.summary()}
 
-ENSEMBLE INFERENCE SIGNALS:
-Model 2 (Geographic):   {p_m2:.4f}
-Model 3 (Category):     {p_m3:.4f}
-Model 4 (Velocity):     {p_m4:.4f}
-Stacked Meta-Score:     {meta_score:.4f}
+MODEL SIGNALS:
+{_model_signals(p_m2, p_m3, p_m4, meta_score)}
 ======================================================================
 NARRATIVE:
 {narrative}
@@ -297,29 +301,17 @@ def _highest_risk_alert(sample_size):
     transaction the model actually flagged -- there is no mode in which a narrative
     is written from invented scores, or from a transaction below the threshold.
     """
-    import duckdb
-
-    from scripts.config import ARTIFACTS_DIR, DB_PATH, resolve_model_dir
-    from scripts.inference_engine import (load_models, run_inference,
+    from scripts.config import ARTIFACTS_DIR, resolve_model_dir
+    from scripts.inference_engine import (development_sample, load_models, run_inference,
                                           select_highest_risk_alert)
 
-    con = duckdb.connect(str(DB_PATH))
-    try:
-        df = con.execute(f"""
-            SELECT f.*, t.merchant, t.category
-            FROM fct_fraud_features f
-            LEFT JOIN stg_transactions_test t ON f.trans_num = t.trans_num
-            WHERE f.evaluation_role = 'development_holdout'
-            LIMIT {int(sample_size)}
-        """).df()
-    finally:
-        con.close()
+    df = development_sample(sample_size)
 
     model_dir = resolve_model_dir(ARTIFACTS_DIR)
     meta_probs, p_m2, p_m3, p_m4, triggered = run_inference(df, *load_models(model_dir))
     i = select_highest_risk_alert(meta_probs, triggered)
-    return (df.iloc[i].to_dict(), float(p_m2[i]), float(p_m3[i]),
-            float(p_m4[i]), float(meta_probs[i]), int(triggered.sum()), len(df), model_dir.name)
+    return (df.iloc[i].to_dict(), *component_scores(i, p_m2, p_m3, p_m4),
+            float(meta_probs[i]), int(triggered.sum()), len(df), model_dir.name)
 
 
 def main():
@@ -354,8 +346,7 @@ def main():
         print(f"No narrative draft generated: {e}")
         raise SystemExit(1)
     print(f"{n_alerts} alert(s) in {n_scored:,} scored transactions.")
-    print(f"Riskiest alert: {txn['trans_num']}  meta-score={meta_score:.4f}  "
-          f"(base: {p_m2:.4f} / {p_m3:.4f} / {p_m4:.4f})  "
+    print(f"Riskiest alert: {txn['trans_num']}  score={meta_score:.4f}  "
           f"ground-truth is_fraud={int(txn.get('is_fraud', -1))}")
 
     narrative = generate_sar_narrative(txn, p_m2, p_m3, p_m4, meta_score)

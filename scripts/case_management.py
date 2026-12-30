@@ -195,8 +195,11 @@ class CaseStore:
         os.chmod(self.path, 0o600)
 
     @contextmanager
-    def _connect(self):
-        con = sqlite3.connect(self.path, timeout=10)
+    def _connect(self, *, create=False):
+        # Only initialization may create a database. A missing volume must not
+        # silently turn into an empty case history during a request.
+        mode = "rwc" if create else "rw"
+        con = sqlite3.connect(f"{self.path.absolute().as_uri()}?mode={mode}", uri=True, timeout=10)
         try:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA foreign_keys = ON")
@@ -206,8 +209,15 @@ class CaseStore:
             # sqlite's own context manager commits/rolls back but does not close.
             con.close()
 
-    def _initialize(self) -> None:
+    def check_ready(self) -> None:
+        """Probe the existing schema without running migrations or reading case data."""
         with self._connect() as con:
+            con.execute("SELECT organization_id, version FROM cases LIMIT 0")
+            con.execute("SELECT event_hash FROM case_events LIMIT 0")
+            con.execute("SELECT sha256 FROM case_evidence LIMIT 0")
+
+    def _initialize(self) -> None:
+        with self._connect(create=True) as con:
             con.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS cases (

@@ -21,7 +21,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from scripts.config import ARTIFACTS_DIR, DB_PATH, resolve_model_dir
+from scripts.config import DB_PATH, RAW_DATA_DIR, resolve_model_dir
 from scripts.evaluation_utils import (calibration_summary,
                                       calendar_span_days,
                                       day_block_bootstrap_pr_auc,
@@ -47,10 +47,10 @@ def load_windows(role):
         evaluation = con.execute("""
             SELECT f.*, t.gender, t.category AS raw_category, t.state AS raw_state
             FROM fct_fraud_features f
-            LEFT JOIN stg_transactions_test t USING (trans_num)
+            LEFT JOIN read_csv_auto(?, types={'trans_num': 'VARCHAR'}) t USING (trans_num)
             WHERE f.evaluation_role = ?
             ORDER BY f.trans_date_trans_time, f.trans_num
-        """, [role]).df()
+        """, [str(RAW_DATA_DIR / "fraudTest.csv"), role]).df()
     finally:
         con.close()
     if evaluation.empty:
@@ -58,8 +58,12 @@ def load_windows(role):
     return train, evaluation
 
 
-def score_models(frame):
-    meta, p2, p3, p4, _ = run_inference(frame, *load_models(ARTIFACTS_DIR))
+def score_models(frame, models=None):
+    if models is None:
+        models = load_models()
+    meta, p2, p3, p4, _ = run_inference(frame, *models)
+    if p2 is None:
+        return {"calibrated": meta, "raw_detector": models[0].raw_scores(frame)}
     return {"model_2": p2, "model_3": p3, "model_4": p4, "ensemble": meta}
 
 
@@ -173,7 +177,9 @@ def main():
         parser.error("Require non-negative alert budget, >=20 bootstrap samples and >=1 latency run")
 
     train, frame = load_windows(args.window)
-    probabilities = score_models(frame)
+    model_dir = resolve_model_dir()
+    models = load_models(model_dir)
+    probabilities = score_models(frame, models)
     probabilities["simple_logistic"] = score_simple_baseline(train, frame)
     y = frame["is_fraud"].to_numpy()
     if np.unique(y).size != 2:
@@ -181,7 +187,7 @@ def main():
     amounts = frame["amt"].to_numpy()
     timestamps = pd.to_datetime(frame["trans_date_trans_time"])
     span_days = calendar_span_days(timestamps)
-    threshold = float((resolve_model_dir() / "meta_threshold.txt").read_text().strip())
+    threshold = models[-1]
 
     print("=" * 84)
     print(f"EVALUATION WINDOW: {args.window}  ({len(frame):,} rows; {int(y.sum()):,} frauds)")
@@ -215,19 +221,19 @@ def main():
               f"Brier={ranking[name]['brier']:.6f}  ECE={ranking[name]['ece']:.5f}")
 
     best_pr = max(ranking, key=lambda k: ranking[k]["pr_auc"])
-    if best_pr != "ensemble":
+    if "ensemble" in ranking and best_pr != "ensemble":
         gap = ranking[best_pr]["pr_auc"] - ranking["ensemble"]["pr_auc"]
         print(f"\nNOTE: {best_pr} leads the ensemble on PR AUC by {gap:.4f}. "
               f"Ensemble ECE={ranking['ensemble']['ece']:.5f}; "
               f"{best_pr} ECE={ranking[best_pr]['ece']:.5f}. "
               "Review the measured ranking/calibration tradeoff before retaining the ensemble.")
 
-    ensemble = probabilities["ensemble"]
-    current = cost_at(y, amounts, ensemble, threshold, args.investigation_cost)
+    active = probabilities["ensemble" if "ensemble" in probabilities else "calibrated"]
+    current = cost_at(y, amounts, active, threshold, args.investigation_cost)
     operating_points = {"current": current}
     if args.window == "development_holdout":
         operating_points.update(exploratory_operating_points(
-            y, amounts, ensemble, args.investigation_cost, args.alert_budget * span_days))
+            y, amounts, active, args.investigation_cost, args.alert_budget * span_days))
 
     print("\nOPERATING POINTS")
     for label, row in operating_points.items():
@@ -235,22 +241,22 @@ def main():
               f"alerts/day={row['alerts']/span_days:.1f} precision={row['precision']:.1%} "
               f"recall={row['recall']:.1%} total_cost=${row['total_cost']:,.0f}")
 
-    calibration = calibration_summary(y, ensemble)
-    alert_mask = ensemble >= threshold
-    alert_calibration = (calibration_summary(y[alert_mask], ensemble[alert_mask], bins=5)
+    calibration = calibration_summary(y, active)
+    alert_mask = active >= threshold
+    alert_calibration = (calibration_summary(y[alert_mask], active[alert_mask], bins=5)
                          if alert_mask.any() else None)
     print(f"\nCALIBRATION: Brier={calibration['brier']:.6f} "
           f"ECE={calibration['ece']:.4f} MCE={calibration['mce']:.4f}")
     if alert_mask.any():
-        print(f"Alert region: predicted={ensemble[alert_mask].mean():.3f}, "
+        print(f"Alert region: predicted={active[alert_mask].mean():.3f}, "
               f"observed={y[alert_mask].mean():.3f}, "
-              f"gap={ensemble[alert_mask].mean()-y[alert_mask].mean():+.3f}")
+              f"gap={active[alert_mask].mean()-y[alert_mask].mean():+.3f}")
 
     frame = frame.copy()
     frame["amount_band"] = pd.qcut(frame["amt"], q=4, duplicates="drop").astype(str)
     frame["calendar_month"] = timestamps.dt.to_period("M").astype(str)
     subgroup = {
-        column: subgroup_metrics(frame, y, ensemble, threshold, column)
+        column: subgroup_metrics(frame, y, active, threshold, column)
         for column in ("gender", "raw_category", "amount_band", "calendar_month")
     }
     print("\nSUPPORTED SLICES (descriptive, not a fairness certification)")
@@ -260,13 +266,12 @@ def main():
             print(f"{column:<18} groups={len(rows):>2} recall range "
                   f"{min(recalls):.1%}..{max(recalls):.1%}")
 
-    models = load_models(ARTIFACTS_DIR)
     latency = benchmark_latency(frame, models, args.latency_runs)
     print(f"\nLOCAL BATCH LATENCY: p50={latency['batch_ms_p50']:.1f} ms for "
           f"{latency['sample_rows']:,} rows ({latency['ms_per_row_p50']:.4f} ms/row)")
 
     payload = {
-        "model_version": resolve_model_dir().name,
+        "model_version": model_dir.name,
         "evaluation_role": args.window,
         "historically_pristine": False,
         "rows": len(frame),

@@ -20,8 +20,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scripts.config import ARTIFACTS_DIR, DB_PATH, PROJECT_ROOT, resolve_model_dir
 from scripts.case_management import CaseStore, ReviewerRole
 from scripts.evidence import EvidenceStore
-from scripts.inference_engine import (NoAlertsInSample, load_models, run_inference,
-                                      select_highest_risk_alert)
+from scripts.inference_engine import (NoAlertsInSample, component_scores, development_sample,
+                                      load_models, run_inference, select_highest_risk_alert)
 from scripts.sar_agent import generate_sar_narrative, save_sar_report
 from scripts.security import ALERT_INGESTOR, INVESTIGATOR, local_development_principal
 
@@ -92,21 +92,7 @@ def verify_duckdb_schema(expected_rows=EXPECTED_ROWS):
 
 def _load_scored_test_sample(limit=10000):
     """Score a real slice of the development holdout with the demo artifacts."""
-    if type(limit) is not int or limit < 1:
-        raise ValueError("Sample limit must be a positive integer")
-    con = duckdb.connect(str(DB_PATH), read_only=True)
-    try:
-        df = con.execute("""
-            SELECT f.*, t.merchant, t.category
-            FROM fct_fraud_features f
-            LEFT JOIN stg_transactions_test t ON f.trans_num = t.trans_num
-            WHERE f.evaluation_role = 'development_holdout'
-            ORDER BY f.trans_date_trans_time, f.trans_num
-            LIMIT ?
-        """, [limit]).df()
-    finally:
-        con.close()
-
+    df = development_sample(limit)
     if df.empty:
         raise ValueError("No development-holdout rows available for verification")
     model_dir = resolve_model_dir(ARTIFACTS_DIR)
@@ -148,13 +134,12 @@ def verify_sar_agent():
 
     txn = df.iloc[idx].to_dict()
     meta_score = float(meta_probs[idx])
+    components = component_scores(idx, p_m2, p_m3, p_m4)
     print(f"{int(triggered.sum())} alert(s) in a sample of {len(df):,}. "
-          f"Selected {txn['trans_num']} with live meta-score {meta_score:.4f} "
-          f"(base models: {p_m2[idx]:.4f} / {p_m3[idx]:.4f} / {p_m4[idx]:.4f}); "
+          f"Selected {txn['trans_num']} with live score {meta_score:.4f} "
           f"ground-truth is_fraud={int(txn.get('is_fraud', -1))}")
 
-    narrative = generate_sar_narrative(
-        txn, float(p_m2[idx]), float(p_m3[idx]), float(p_m4[idx]), meta_score)
+    narrative = generate_sar_narrative(txn, *components, meta_score)
     if not narrative:
         print("ERROR: Failed to generate an investigation narrative draft.")
         return False
@@ -205,9 +190,7 @@ def verify_sar_agent():
             )
             file_path = save_sar_report(
                 txn,
-                float(p_m2[idx]),
-                float(p_m3[idx]),
-                float(p_m4[idx]),
+                *components,
                 meta_score,
                 narrative,
                 model_version=case.model_version,

@@ -69,15 +69,47 @@ variation. A simple six-feature logistic baseline reaches only 0.3140 developmen
 and 0.1636 locked-tail PR AUC. Full machine-readable evidence is in
 [`reports/`](reports/).
 
-**The ensemble does not beat its own best base learner on ranking.** Model 4 alone
-scores 0.7835 development and 0.6825 locked — ahead of the ensemble on both windows,
-though the bootstrap intervals overlap. The ensemble is retained because it is
-lower in aggregate calibration error (ECE 0.00082 vs 0.00291 on development).
-That aggregate result is a research trade-off, not proof that alert probabilities are
-reliable: the alerting region remains overconfident, as documented below.
-Benchmarking only against the weak logistic baseline would have hidden a comparison
-the ensemble does not win; `evaluate.py` prints it on every run. The full trade-off,
-including where Model 4 is better, is in [MODEL_CARD.md](MODEL_CARD.md#the-ensemble-does-not-win-on-ranking).
+The original raw Model 4 ranked ahead of the ensemble on both windows
+(PR AUC 0.7835 and 0.6825). The ensemble had lower aggregate development ECE
+(0.00082 vs 0.00291), yet overestimated fraud frequency among alerts.
+The [model card](MODEL_CARD.md#the-ensemble-does-not-win-on-ranking) separates
+that historical comparison from the calibrated challengers below.
+
+## Calibrated challengers
+
+### Follow-up with 85% XGBoost
+
+The [registered XGBoost follow-up](reports/xgboost_85_comparison.json) uses
+85% of training rows to fit the classifier. Two separate 7.5% windows fit
+Platt scaling and select a cutoff within the review budget. It reached
+0.8251 PR AUC and 94.22% precision at 7.27 alerts/day. **Recall fell short**
+at 59.44% against the required 60.35%. The candidate remains registered and
+the saved ensemble continues serving. See the [model card](MODEL_CARD.md#follow-up-with-85-xgboost)
+and [registration steps](docs/model-governance.md#registering-the-85-xgboost-candidate).
+
+### Original paired experiment
+
+The [development benchmark](reports/challenger_benchmark.json) scores the saved
+ensemble, an 18-feature XGBoost classifier and a standalone Model 4 forest on
+the same 416,789 transactions. Both new models use a separate calibration window
+and threshold window. The serving ensemble stays in place pending human approval.
+No challenger was evaluated on the locked tail.
+
+**Standalone Model 4 passed the four checks in effect at the time.** With Platt scaling
+it scored 0.7830 PR AUC and 0.001838 Brier, compared with 0.7766 and 0.001980
+for the ensemble. It used 74% less storage and took 46% less time per local
+batch. It flagged four fewer frauds and $670.04 less fraud across 164 days.
+
+Isotonic XGBoost had the lowest Brier score in this three-model comparison (0.001830)
+but missed the paired ranking requirement. Its raw scores performed better
+on development data than the calibration method selected on earlier rows.
+The [model card](MODEL_CARD.md#development-results) covers that reversal,
+the paired intervals and calibration among alerts.
+
+See the [reproduction commands](docs/model-governance.md#reproducing-the-single-model-experiment)
+for training, paired comparisons and local timing. The dashboard shows the
+matching research results alongside the active model. The original comparisons
+predate the tighter Brier limits and must be rerun before promotion.
 
 ---
 
@@ -85,7 +117,7 @@ including where Model 4 is better, is in [MODEL_CARD.md](MODEL_CARD.md#the-ensem
 
 ```
 fraudTrain.csv ─┐
-                ├─► dbt + DuckDB ──► feature mart ──► stacked ensemble ──► alert threshold
+                ├─► dbt + DuckDB ──► feature mart ──► governed detector ──► alert threshold
 fraudTest.csv  ─┘                                                        │
                                                                          ▼
                                             alert case ──► human review ──► RGS disposition
@@ -281,7 +313,10 @@ Streamlit dashboard or expose a real-time scoring API.
 
 | Command | Purpose |
 |---|---|
-| `python scripts/evaluate.py --alert-budget 10` | Simple-baseline/base/ensemble comparison, day-block PR AUC confidence intervals, cost and capacity operating points, calibration, supported subgroup/time slices, and local batch latency. |
+| `python -m scripts.train_challengers` | Fit and register both calibrated challengers against an existing baseline. |
+| `python -m scripts.train_challengers --xgboost-85` | Register one 85% XGBoost candidate with Platt scaling and a workload-constrained threshold. |
+| `python -m scripts.benchmark_challengers --candidates XGB_ID RF_ID` | Verify both recorded comparisons, time the models and write the development benchmark. |
+| `python scripts/evaluate.py --alert-budget 10` | Evaluate the active detector, its component or raw scores, a logistic baseline, day-block intervals, cost, calibration, subgroups and latency. |
 | `python scripts/rolling_validate.py --folds 3 --fast` | Expanding-window retraining and validation of the complete ensemble. `--fast` reduces tree counts but preserves model structure. |
 | `python scripts/drift.py --fail-on-significant` | PSI + KS between the training and scoring windows, across all 19 model features. Exits non-zero on significant drift; runs as a gate in CI. Target encodings are compared on their serving-equivalent columns so the gate measures data, not encoding construction ([docs/target-encoding.md](docs/target-encoding.md)). |
 | `python scripts/calibration.py` | Brier, ECE/MCE and reliability, reported separately for the alerting region. |
@@ -291,25 +326,26 @@ Streamlit dashboard or expose a real-time scoring API.
 
 ### Threshold selection is a business decision
 
-`evaluate.py` costs a false negative at the fraud amount and a false positive at a
-configurable investigation cost (default $25). On the reused development split the
-F1-selected threshold is **not** cost- or capacity-optimal on development:
+`evaluate.py` assigns each missed fraud its transaction amount and charges a
+configurable review cost (default $25) for every alert. These are the original
+ensemble operating points with alert counts divided by 164 inclusive calendar
+days. The alternative thresholds were explored on the reused development window.
 
 | | Threshold | Alerts/day | Precision | Recall | Total cost |
 |---|---|---|---|---|---|
-| Current demo (F1 on calibration) | 0.7868 | 8.5 | 85.9% | 62.3% | $217,185 |
-| Capacity (10/day) | 0.5261 | 9.9 | 78.0% | 66.3% | $181,130 |
-| Cost-minimising | 0.0206 | 18.3 | 51.9% | 81.3% | **$120,024** |
+| Saved ensemble (F1 on calibration) | 0.7868 | 8.37 | 85.9% | 62.3% | $217,185 |
+| Historical capacity point | 0.5261 | 9.80 | 78.0% | 66.3% | $181,130 |
+| Cost-minimising | 0.0206 | 18.07 | 51.9% | 81.3% | **$120,024** |
 
 The lowest modeled cost requires more than twice the current alert volume. Which
 operating point is viable depends on staffing and loss assumptions, not AUC alone.
 
 ### Calibration
 
-Aggregate ECE remains deceptively small because almost every transaction scores near
-the floor. In the alerting region, development scores average 0.960 against an
-observed fraud rate of 0.859 (+10.1 points); the locked tail averages 0.950 against
-0.780 (+17.0 points). The score remains a ranking signal, not a calibrated probability.
+The ensemble's aggregate ECE is small because almost every transaction scores near
+the floor. Its flagged development transactions average 0.960 against an observed
+fraud rate of 0.859 (+10.1 points). The historical locked tail averaged 0.950
+against 0.780 (+17.0 points). Use the ensemble score for ranking.
 
 ### Drift monitoring
 

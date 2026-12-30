@@ -13,8 +13,8 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from scripts.config import ARTIFACTS_DIR, DB_PATH, resolve_model_dir
-from scripts.dashboard_transactions import data_fingerprint, load_alert_queue
+from scripts.config import ARTIFACTS_DIR, CASE_DB_PATH, DB_PATH, resolve_model_dir
+from scripts.dashboard_transactions import data_fingerprint, load_alert_queue, published_comparison
 from scripts.case_management import (
     CaseManagementError,
     CaseStatus,
@@ -22,7 +22,8 @@ from scripts.case_management import (
     ReviewerRole,
     event_to_dict,
 )
-from scripts.inference_engine import load_models, run_inference
+from scripts.inference_engine import component_scores, load_models, run_inference
+from scripts.single_model import FAMILIES, CalibratedDetector
 from scripts.narrative_rendering import markdown_to_html
 from scripts.pii import mask_pan
 from scripts.privacy import safe_error_message
@@ -228,6 +229,13 @@ def load_telemetry(model_dir):
 def load_production_models(model_dir, model_fingerprint):
     return load_models(model_dir)
 
+
+@st.cache_resource
+def load_case_store(path):
+    # Keep session identities out of the shared resource.
+    return CaseStore(path)
+
+
 @st.cache_data(ttl=300, max_entries=4)
 def get_db_transactions(db_path, model_dir, fingerprint, model_fingerprint, _models):
     # Version and input fingerprints bind cached scores to the displayed model/data.
@@ -237,7 +245,7 @@ def get_db_transactions(db_path, model_dir, fingerprint, model_fingerprint, _mod
 # Main Application Title
 st.markdown('<h1 class="app-title">🛡️ AegisAgent: Fraud Investigation Support Demo</h1>', unsafe_allow_html=True)
 st.markdown(
-    "Explore historical synthetic card transactions, inspect ensemble alert scores, "
+    "Explore historical synthetic card transactions, inspect model alert scores, "
     "and generate a 5W+H investigation narrative draft. This demo does not make a "
     "reasonable-grounds-to-suspect (RGS) determination or submit a report to FINTRAC."
 )
@@ -317,31 +325,42 @@ st.sidebar.subheader("⚙️ System Metadata")
 st.sidebar.write("**Model Directory:** `models_artifacts/`")
 st.sidebar.write(f"**Active Version:** `{model_version}`")
 
+detector = models[0] if isinstance(models[0], CalibratedDetector) else None
+model_label = FAMILIES[detector.family] if detector else "Stacked ensemble"
+comparison = published_comparison(model_version)
+st.sidebar.write(f"**Detector:** {model_label}")
+st.sidebar.write(f"**Decision threshold:** `{models[-1]:.4f}`")
 if telemetry:
-    st.sidebar.write(f"**Trained At:** `{pd.Timestamp(telemetry.get('trained_at')).strftime('%Y-%m-%d %H:%M:%S')}`")
-    st.sidebar.write(f"**Decision Threshold:** `{telemetry.get('optimal_threshold', 0.0):.4f}`")
+    if telemetry.get("trained_at"):
+        st.sidebar.write(f"**Trained:** {pd.Timestamp(telemetry['trained_at']):%Y-%m-%d}")
     st.sidebar.caption(f"Selected on: {telemetry.get('threshold_selected_on', 'n/a')}")
-
     st.sidebar.markdown("**Development-holdout performance**")
-    st.sidebar.write(f"- PR AUC: `{telemetry.get('development_pr_auc_meta', telemetry.get('test_pr_auc_meta', 0.0)):.4f}`")
-    st.sidebar.write(f"- ROC AUC: `{telemetry.get('development_auc_meta', telemetry.get('test_auc_meta', 0.0)):.4f}`")
-    st.sidebar.write(f"- Precision: `{telemetry.get('development_precision', telemetry.get('test_precision', 0.0)):.2%}`")
-    st.sidebar.write(f"- Recall: `{telemetry.get('development_recall', telemetry.get('test_recall', 0.0)):.2%}`")
-    st.sidebar.caption(
-        "PR AUC is the headline metric here: at ~0.4% fraud prevalence, ROC AUC "
-        "flatters every model."
-    )
+    development = comparison[0] if comparison else telemetry.get("development", {})
+    for label, field, legacy, fmt in (
+        ("PR AUC", "pr_auc", "pr_auc_meta", ".4f"),
+        ("ROC AUC", "roc_auc", "auc_meta", ".4f"),
+        ("Precision", "precision", "precision", ".2%"),
+        ("Recall", "recall", "recall", ".2%"),
+        ("Brier", "brier", "brier", ".6f"),
+        ("ECE", "ece", "ece", ".5f"),
+        ("Alerts", "alerts", "alerts", ","),
+        ("Alerts/day", "alerts_per_day", "alerts_per_day", ".2f"),
+    ):
+        value = development.get(field, telemetry.get(f"development_{legacy}"))
+        if value is not None:
+            st.sidebar.write(f"- {label}: `{value:{fmt}}`")
+    if not detector and "development_auc_m2" in telemetry:
+        with st.sidebar.expander("Base model ROC AUC"):
+            for n in (2, 3, 4):
+                st.write(f"Model {n}: {telemetry[f'development_auc_m{n}']:.4f}")
 
-    development_alerts = telemetry.get('development_alerts', telemetry.get('test_alerts'))
-    if development_alerts:
-        st.sidebar.markdown("**Operational load**")
-        st.sidebar.write(f"- Alerts: `{development_alerts:,}`")
-        st.sidebar.write(f"- Per day: `{telemetry.get('development_alerts_per_day', telemetry.get('test_alerts_per_day', 0))}`")
-
-    with st.sidebar.expander("Base Model Performance (Development ROC AUC)"):
-        st.sidebar.write(f"- Model 2 (Geo): `{telemetry.get('development_auc_m2', telemetry.get('test_auc_m2', 0.0)):.4f}`")
-        st.sidebar.write(f"- Model 3 (Cat): `{telemetry.get('development_auc_m3', telemetry.get('test_auc_m3', 0.0)):.4f}`")
-        st.sidebar.write(f"- Model 4 (Vel): `{telemetry.get('development_auc_m4', telemetry.get('test_auc_m4', 0.0)):.4f}`")
+if comparison:
+    with st.expander("Development benchmark · three detectors"):
+        st.caption("Historical synthetic transactions with a separate alert threshold for each model. "
+                   "The locked evaluation window was excluded.")
+        st.dataframe(pd.DataFrame(comparison[1]), hide_index=True, width="stretch")
+        st.caption("Lower Brier scores indicate smaller squared errors. Batch times cover 5,000 rows "
+                   "on the benchmark machine. Flagged amounts are not recovered losses.")
 
 # 1. Metrics Layer (Displaying the 4 key values with clean icons)
 st.subheader("📊 Transaction Profile")
@@ -384,50 +403,35 @@ with col4:
 
 # 2. Inference Telemetry Section
 st.markdown("<div class='custom-hr'></div>", unsafe_allow_html=True)
-st.subheader("🧠 Stacking Ensemble Telemetry")
-
-# Load models and threshold
-model_2, model_3, model_4, scaler_4, meta_model, threshold = models
-
-# Re-score the selected alert with the same version used to build the queue.
+st.subheader(f"🧠 {model_label}")
+threshold = models[-1]
 df_row = pd.DataFrame([selected_txn])
 try:
-    meta_p, p_m2, p_m3, p_m4, triggered_alert = run_inference(
-        df_row, model_2, model_3, model_4, scaler_4, meta_model, threshold
-    )
+    meta_p, p_m2, p_m3, p_m4, triggered_alert = run_inference(df_row, *models)
     meta_score = float(meta_p[0])
-    p_m2_val = float(p_m2[0])
-    p_m3_val = float(p_m3[0])
-    p_m4_val = float(p_m4[0])
+    p_m2_val, p_m3_val, p_m4_val = component_scores(0, p_m2, p_m3, p_m4)
     triggered = bool(triggered_alert[0])
 except Exception:
     st.error("The transaction could not be scored. Check its features and model bundle.")
     st.stop()
 
-# Layout: Base model progress bars (left) + Risk Gauge (right)
 col_left, col_right = st.columns([3, 2], gap="large")
-
 with col_left:
-    st.write("##### Base Model Probability Outputs")
-    
-    # Model 2 Progress Bar
-    st.markdown("**Model 2 (Geographic Focus)** - Geographic anomaly index")
-    st.progress(p_m2_val)
-    st.markdown(f"<p style='text-align: right; margin-top:-15px; color:#8b949e; font-size:0.9rem;'>Score: <b>{p_m2_val:.4f}</b></p>", unsafe_allow_html=True)
-    
-    # Model 3 Progress Bar
-    st.markdown("**Model 3 (Category Focus)** - Category spend anomaly index")
-    st.progress(p_m3_val)
-    st.markdown(f"<p style='text-align: right; margin-top:-15px; color:#8b949e; font-size:0.9rem;'>Score: <b>{p_m3_val:.4f}</b></p>", unsafe_allow_html=True)
-    
-    # Model 4 Progress Bar
-    st.markdown("**Model 4 (Velocity Focus)** - Card transaction rate and velocity index")
-    st.progress(p_m4_val)
-    st.markdown(f"<p style='text-align: right; margin-top:-15px; color:#8b949e; font-size:0.9rem;'>Score: <b>{p_m4_val:.4f}</b></p>", unsafe_allow_html=True)
+    if detector:
+        st.write("##### Score calibration")
+        st.write("Platt scaling" if detector.method == "platt" else "Isotonic regression")
+        st.caption("Fitted on earlier synthetic transactions. Reliability can change over time.")
+        st.metric("Raw detector score", f"{detector.raw_scores(df_row)[0]:.4f}")
+    else:
+        st.write("##### Base model scores")
+        for label, value in (("Geographic", p_m2_val), ("Category", p_m3_val), ("Velocity", p_m4_val)):
+            st.progress(value, text=f"{label} · {value:.4f}")
 
 with col_right:
-    st.write("##### Stacked Classifier Assessment")
-    
+    st.write("##### Alert assessment")
+    if not detector:
+        st.warning("Use this score for ranking. It can overestimate fraud frequency among alerts.")
+
     # Risk gauge visualization
     risk_color = "#ff7b72" if triggered else "#58a6ff"
     gradient = "linear-gradient(to right, #58a6ff, #f0883e, #ff7b72)" if triggered else "linear-gradient(to right, #58a6ff, #388bfd)"
@@ -438,8 +442,8 @@ with col_right:
     <div class="{gauge_class}">
         <h4 style="margin-top:0; color:{risk_color} !important; font-size: 1.1rem; text-transform: uppercase; letter-spacing: 1px;">{status_text}</h4>
         <div style="display: flex; justify-content: space-between; align-items: baseline; margin-top: 10px; margin-bottom: 5px;">
-            <span style="font-size: 2.2rem; font-weight: 800; color: #f0f6fc;">{meta_score * 100:.2f}%</span>
-            <span style="font-size: 0.9rem; color: #8b949e;">Meta-Score</span>
+            <span style="font-size: 2.2rem; font-weight: 800; color: #f0f6fc;">{meta_score:.4f}</span>
+            <span style="font-size: 0.9rem; color: #8b949e;">{"Calibrated score" if detector else "Ranking score"}</span>
         </div>
         <div style="background-color: #21262d; border-radius: 4px; height: 12px; width: 100%; position: relative; border: 1px solid #30363d; overflow: hidden; margin-top: 10px;">
             <div style="background: {gradient}; height: 100%; width: {meta_score * 100:.1f}%;"></div>
@@ -447,7 +451,7 @@ with col_right:
         </div>
         <div style="display: flex; justify-content: space-between; font-size: 0.8rem; color: #8b949e; margin-top: 6px;">
             <span>Lower score</span>
-            <span style="color: {risk_color}; font-weight: 600;">Threshold Limit: {threshold:.4f} ({threshold * 100:.1f}%)</span>
+            <span style="color: {risk_color}; font-weight: 600;">Threshold: {threshold:.4f}</span>
             <span>Higher score</span>
         </div>
     </div>
@@ -543,8 +547,8 @@ if triggered:
     )
 
     st.markdown("#### Human review case")
-    case_store = CaseStore(principal=security_principal)
-    case_record = case_store.find_by_transaction(selected_txn["trans_num"])
+    case_store = load_case_store(CASE_DB_PATH)
+    case_record = case_store.find_by_transaction(selected_txn["trans_num"], principal=security_principal)
 
     if case_record is None:
         st.caption(
@@ -581,12 +585,13 @@ if triggered:
     st.caption(f"Case version {case_record.version} · updated {case_record.updated_at}")
 
     with st.expander("Case event history"):
-        history_rows = [event_to_dict(event) for event in case_store.history(case_record.case_id)]
+        history = case_store.history(case_record.case_id, principal=security_principal)
+        history_rows = [event_to_dict(event) for event in history]
         for row in history_rows:
             row["metadata"] = json.dumps(row["metadata"], sort_keys=True)
         st.dataframe(history_rows, width="stretch", hide_index=True)
 
-    evidence_rows = case_store.list_evidence(case_record.case_id)
+    evidence_rows = case_store.list_evidence(case_record.case_id, principal=security_principal)
     with st.expander(f"Evidence inventory ({len(evidence_rows)})"):
         if evidence_rows:
             st.dataframe(
@@ -609,7 +614,7 @@ if triggered:
         else:
             st.caption("No evidence artifacts are linked to this case.")
         if st.button("Verify Case & Evidence Integrity"):
-            integrity = case_store.verify_integrity(case_record.case_id)
+            integrity = case_store.verify_integrity(case_record.case_id, principal=security_principal)
             if integrity["ok"]:
                 st.success(
                     f"Verified {integrity['events_verified']} events and "
@@ -754,7 +759,7 @@ if triggered:
                         expected_case_version=case_record.version,
                         case_store=case_store,
                     )
-                    saved = case_store.list_evidence(case_record.case_id)[-1]
+                    saved = case_store.list_evidence(case_record.case_id, principal=security_principal)[-1]
                     st.success(
                         f"Draft preserved and linked as `{saved.evidence_id}` at `{file_path}`. "
                         f"SHA-256: `{saved.sha256}`"

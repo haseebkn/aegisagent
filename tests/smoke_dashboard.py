@@ -6,6 +6,7 @@ not leak between tests. No narrative-provider calls or RGS decisions are made.
 import tempfile
 from pathlib import Path
 import os
+from unittest.mock import patch
 
 
 def main():
@@ -26,11 +27,18 @@ def main():
             return next((item for item in app.button if item.label == label), None)
 
         healthy()
+        if "MODELS_ARTIFACTS_DIR" in os.environ:
+            from scripts.config import resolve_model_dir
+
+            single = (resolve_model_dir() / "detector.joblib").exists()
+            assert any(item.label == "Raw detector score" for item in app.metric) == single
+            assert any("Base model scores" in item.value for item in app.markdown) != single
         picker = next(item for item in app.selectbox if item.label == "Choose Transaction")
         assert picker.options, "The dashboard must offer actual model alerts"
         create = button("Create Investigation Case")
         assert create is not None, "The highest-scoring actual alert must be selected by default"
-        create.click().run()
+        with patch.object(CaseStore, "_initialize", side_effect=AssertionError("Repeated setup")):
+            create.click().run()
         healthy()
         next(item for item in app.text_area if item.label == "Assignment rationale").set_value(
             "Scripted synthetic demonstration of the investigator assignment workflow."

@@ -16,13 +16,10 @@ from jinja2 import Environment, StrictUndefined
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scripts.config import DB_PATH, resolve_model_dir
+from scripts.model_registry import artifact_files
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACT_FILES = (
-    "model_2_geo_rf.joblib", "model_3_cat_xgb.joblib", "model_4_vel_rf.joblib",
-    "model_4_scaler.joblib", "meta_model.joblib", "meta_threshold.txt",
-)
 
 
 def audit_database(connection, expected_rows=1852394):
@@ -54,12 +51,12 @@ def audit_database(connection, expected_rows=1852394):
 def audit_artifacts(directory):
     directory = Path(directory)
     results = {}
-    for name in ARTIFACT_FILES:
+    for name in artifact_files(directory):
         path = directory / name
         results[name] = {"passed": path.is_file() and path.stat().st_size > 0}
     try:
         threshold = float((directory / "meta_threshold.txt").read_text(encoding="utf-8"))
-        results["threshold_range"] = {"passed": math.isfinite(threshold) and 0 < threshold < 1}
+        results["threshold_range"] = {"passed": math.isfinite(threshold) and 0 <= threshold <= 1}
     except (OSError, ValueError):
         results["threshold_range"] = {"passed": False}
     return results

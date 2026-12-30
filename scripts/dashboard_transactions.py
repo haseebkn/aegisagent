@@ -1,13 +1,16 @@
 """Build a bounded investigator queue from actual development-window model alerts."""
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
 import pandas as pd
 
-from scripts.config import RAW_DATA_DIR
+from scripts.config import MODEL_REGISTRY_PATH, PROJECT_ROOT, RAW_DATA_DIR
 from scripts.inference_engine import run_inference
+from scripts.model_registry import load_registry
+from scripts.single_model import FAMILIES
 
 
 @dataclass
@@ -15,6 +18,43 @@ class AlertQueue:
     transactions: list[dict]
     scored_rows: int
     alert_count: int
+
+
+def published_comparison(version, *, path=PROJECT_ROOT / "reports/challenger_benchmark.json",
+                         registry_path=MODEL_REGISTRY_PATH):
+    """Omit the optional research panel for unrelated stores or superseded evidence."""
+    if not path.is_file() or not registry_path.is_file():
+        return None
+    registry = load_registry(registry_path)
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        if (report["evaluation_role"] != "development_holdout" or report["training"]["fast"]
+                or version not in report["models"] or registry["champion"] != version):
+            return None
+        rows = []
+        for name, model in report["models"].items():
+            record = registry["versions"][name]
+            if (model["manifest_sha256"] != record["manifest_sha256"] or
+                    (name != report["champion"] and
+                     model["comparison_report_sha256"] != record["comparison_report_sha256"])):
+                return None
+            metrics = model["metrics"]
+            rows.append({
+                "Model": FAMILIES.get(model["family"], "Stacked ensemble") + (" (active)" if name == version else ""),
+                "Calibration": model.get("calibration", {}).get("method", "—"),
+                "PR AUC": f"{metrics['pr_auc']:.4f}",
+                "Precision": f"{metrics['precision']:.1%}",
+                "Recall": f"{metrics['recall']:.1%}",
+                "Brier": f"{metrics['brier']:.6f}",
+                "Alerts/day": f"{metrics['alerts_per_day']:.2f}",
+                "Fraud amount flagged": f"${metrics['fraud_amount_captured']:,.2f}",
+                "Batch p50": f"{model['latency']['batch_ms_p50']:.1f} ms",
+                "Bundle": f"{model['artifact_bytes'] / 2**20:.2f} MiB",
+            })
+        return report["models"][version]["metrics"], rows
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        # A missing or incomplete research summary must never prevent case review.
+        return None
 
 
 def load_alert_queue(db_path, models, *, raw_data_dir=RAW_DATA_DIR, limit=200,
