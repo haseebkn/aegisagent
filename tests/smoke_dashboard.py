@@ -17,7 +17,8 @@ def main():
         from streamlit.testing.v1 import AppTest
         from scripts.case_management import CaseStore
 
-        app = AppTest.from_file("app.py", default_timeout=180).run()
+        dashboard = Path(__file__).resolve().parents[1] / "app.py"
+        app = AppTest.from_file(str(dashboard), default_timeout=180).run()
 
         def healthy():
             assert not app.exception, [item.message for item in app.exception]
