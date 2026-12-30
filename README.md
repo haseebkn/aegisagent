@@ -1,5 +1,7 @@
 # AegisAgent: Fraud Detection & Investigation Narrative Drafting
 
+[![CI](https://github.com/haseebkn/aegisagent/actions/workflows/ci.yml/badge.svg)](https://github.com/haseebkn/aegisagent/actions/workflows/ci.yml)
+
 AegisAgent scores historical card transactions with a stacked ML ensemble, creates
 investigation alerts, and can draft a grounded 5W+H narrative for human review. It is
 a portfolio/research project built on a public synthetic dataset—not a production
@@ -8,9 +10,31 @@ not a reasonable-grounds-to-suspect (RGS) determination. See
 [Regulatory scope](docs/regulatory-scope.md), [MODEL_CARD.md](MODEL_CARD.md), and
 [Scope & limitations](#scope--limitations).
 
-The models originate from an MSc capstone (*Feature-Enhanced Machine Learning Models
+The models originate from a Master of Data Science (MDSc) capstone (*Feature-Enhanced Machine Learning Models
 for Credit Card Fraud Detection*, Memorial University of Newfoundland); this repo is
 the data-engineering, serving and reporting layer built around them.
+
+## Start here
+
+For hiring reviewers: [portfolio overview and interview walkthrough](docs/portfolio.md),
+[audit findings and fixes](docs/audit-2026-09.md), and [model card](MODEL_CARD.md).
+The project demonstrates temporal feature engineering, model validation, case workflow
+design, authorization, evidence integrity, and controlled model promotion.
+
+Run the complete synthetic demo after installing dependencies:
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m scripts.demo --serve
+```
+
+This creates 14,500 fixture transactions in a new `.demo/run-*` directory, builds the
+real dbt feature mart, trains a small model bundle, verifies inference and case/evidence
+integrity, runs the drift gate, then starts the dashboard at `http://127.0.0.1:8502`.
+Use `--port PORT` or `AEGIS_DASHBOARD_PORT` to choose another dashboard port.
+Omit `--serve` for automated verification. No dataset download or cloud credentials
+are needed. Fixture scores verify software behavior; they are not research results.
+Python 3.11 is the CI/container reference environment.
 
 ## Watch the walkthrough (2:17)
 
@@ -35,7 +59,14 @@ https://github.com/user-attachments/assets/bf3461e3-96d8-4d42-baf9-cb2939137cc1
 
 ---
 
-## Current temporal evaluation
+## Historical temporal evaluation
+
+These are retained Phase 1 measurements, not results regenerated for release 0.8.0.
+The September audit tightened internal validation by freezing label encodings at each
+fit boundary and corrected exposure/capacity calculations. The checked-in reports
+remain historical evidence; they must be regenerated on development data after a
+governed retraining before describing the revised training pipeline's performance.
+The locked tail was not reopened during this audit.
 
 Phase 1 divides `fraudTest.csv` chronologically: the first 75% is the development
 holdout and the final 25% is a prospectively locked evaluation tail. The tail is not
@@ -59,14 +90,47 @@ variation. A simple six-feature logistic baseline reaches only 0.3140 developmen
 and 0.1636 locked-tail PR AUC. Full machine-readable evidence is in
 [`reports/`](reports/).
 
-**The ensemble does not beat its own best base learner on ranking.** Model 4 alone
-scores 0.7835 development and 0.6825 locked — ahead of the ensemble on both windows,
-though the bootstrap intervals overlap. The ensemble is retained because it is
-markedly better *calibrated* (ECE 0.00082 vs 0.00291 on development), which matters
-when the score is shown to a reviewer and converted to an alert by a threshold.
-Benchmarking only against the weak logistic baseline would have hidden a comparison
-the ensemble does not win; `evaluate.py` prints it on every run. The full trade-off,
-including where Model 4 is better, is in [MODEL_CARD.md](MODEL_CARD.md#the-ensemble-does-not-win-on-ranking).
+The original raw Model 4 ranked ahead of the ensemble on both windows
+(PR AUC 0.7835 and 0.6825). The ensemble had lower aggregate development ECE
+(0.00082 vs 0.00291), yet overestimated fraud frequency among alerts.
+The [model card](MODEL_CARD.md#the-ensemble-does-not-win-on-ranking) separates
+that historical comparison from the calibrated challengers below.
+
+## Calibrated challengers
+
+### Follow-up with 85% XGBoost
+
+The [registered XGBoost follow-up](reports/xgboost_85_comparison.json) uses
+85% of training rows to fit the classifier. Two separate 7.5% windows fit
+Platt scaling and select a cutoff within the review budget. It reached
+0.8251 PR AUC and 94.22% precision at 7.27 alerts/day. **Recall fell short**
+at 59.44% against the required 60.35%. The candidate remains registered and
+the saved ensemble continues serving. See the [model card](MODEL_CARD.md#follow-up-with-85-xgboost)
+and [registration steps](docs/model-governance.md#registering-the-85-xgboost-candidate).
+
+### Original paired experiment
+
+The [development benchmark](reports/challenger_benchmark.json) scores the saved
+ensemble, an 18-feature XGBoost classifier and a standalone Model 4 forest on
+the same 416,789 transactions. Both new models use a separate calibration window
+and threshold window. The serving ensemble stays in place pending human approval.
+No challenger was evaluated on the locked tail.
+
+**Standalone Model 4 passed the four checks in effect at the time.** With Platt scaling
+it scored 0.7830 PR AUC and 0.001838 Brier, compared with 0.7766 and 0.001980
+for the ensemble. It used 74% less storage and took 46% less time per local
+batch. It flagged four fewer frauds and $670.04 less fraud across 164 days.
+
+Isotonic XGBoost had the lowest Brier score in this three-model comparison (0.001830)
+but missed the paired ranking requirement. Its raw scores performed better
+on development data than the calibration method selected on earlier rows.
+The [model card](MODEL_CARD.md#development-results) covers that reversal,
+the paired intervals and calibration among alerts.
+
+See the [reproduction commands](docs/model-governance.md#reproducing-the-single-model-experiment)
+for training, paired comparisons and local timing. The dashboard shows the
+matching research results alongside the active model. The original comparisons
+predate the tighter Brier limits and must be rerun before promotion.
 
 ---
 
@@ -74,7 +138,7 @@ including where Model 4 is better, is in [MODEL_CARD.md](MODEL_CARD.md#the-ensem
 
 ```
 fraudTrain.csv ─┐
-                ├─► dbt + DuckDB ──► feature mart ──► stacked ensemble ──► alert threshold
+                ├─► dbt + DuckDB ──► feature mart ──► governed detector ──► alert threshold
 fraudTest.csv  ─┘                                                        │
                                                                          ▼
                                             alert case ──► human review ──► RGS disposition
@@ -95,10 +159,12 @@ materializing them is 33% slower ([docs/materialization.md](docs/materialization
 **Model layer.** Three base learners (geographic RF, category XGBoost, velocity RF)
 feed a logistic-regression meta-learner. Model fitting uses a chronological 70% base /
 15% blend / 15% threshold-selection split within `fraudTrain.csv`. All model inputs
-are available at event time: target encodings use earlier labels only, card histories
+exclude current/future events: target encodings use earlier labels only, card histories
 use the prior 90 days, and velocity excludes the current event. `fraudTest.csv` was
 historically inspected, so even the prospectively locked tail is not described as a
-pristine independent test.
+pristine independent test. The synthetic dataset has no label-arrival timestamps;
+availability of earlier fraud labels is an explicit simulation assumption. Release
+0.8.0 freezes label maps before blend, calibration, and rolling-validation windows.
 
 **Human-review layer.** A threshold-breaching transaction can create one persisted
 case. The enforced workflow is `alert_open → under_review → rgs_not_reached /
@@ -178,25 +244,52 @@ streamlit run app.py
 To run the Phase 5 case API locally with the explicitly development-only identity:
 
 ```bash
-AEGIS_SECURITY_MODE=development uvicorn service:app --reload
-# Windows PowerShell: $env:AEGIS_SECURITY_MODE='development'; uvicorn service:app --reload
+AEGIS_SECURITY_MODE=development uvicorn service:app --host 127.0.0.1 --port 8002 --reload
+# Windows PowerShell: $env:AEGIS_SECURITY_MODE='development'; uvicorn service:app --host 127.0.0.1 --port 8002 --reload
 ```
 
-OpenAPI is available at `http://127.0.0.1:8000/docs`. Docker Compose starts the same
-development service on port 8000. Do not place it on a public network: production
+OpenAPI is available at `http://127.0.0.1:8002/docs`. Docker Compose starts the API on
+port 8002 and the dashboard on port 8502. Do not place them on a public network: production
 readiness intentionally fails until the later Clerk adapter verifies every request.
+
+To run both alongside other projects:
+
+```bash
+docker compose up --build -d
+```
+
+The dashboard is at `http://127.0.0.1:8502`; API documentation is at
+`http://127.0.0.1:8002/docs`. Both use the same image and case store. Compose mounts
+the feature database and `fraudTest.csv` read-only, resolving description paths in
+the container instead of using Windows paths embedded in saved dbt views. Existing
+model artifacts, the feature database, and `fraudTest.csv` must be present before
+starting. Set `AEGIS_API_PORT` and `AEGIS_DASHBOARD_PORT` in `.env` for overrides.
+
+Compose case history and evidence live in its `aegis_case_data` Docker volume,
+initialized with the image's non-root owner. This supports the case store's private
+file permissions on Windows Docker Desktop. Both services share it, and normal
+container recreation or `docker compose down` preserves it. Local Python runs
+continue to use the host `compliance_logs/` directory; those existing files are
+separate from the Compose volume.
+
+The transaction picker scans the complete development window in batches, then shows
+up to 200 actual threshold-breaching alerts, highest score first. It uses the active
+model's fixed threshold and does not use fraud labels or the locked evaluation tail
+for selection. First load takes longer on the full dataset; scores are cached by
+model version and input file fingerprints for five minutes. A dataset with no model
+alerts displays an empty-state message.
 
 Training now bootstraps a champion only in an empty artifact store. Later runs produce
 challengers and leave serving unchanged:
 
 ```bash
 # Use a dedicated local governance identity; production still requires Clerk.
-AEGIS_DEV_ROLES=model_governance_reviewer python scripts/model_ops.py status
-AEGIS_DEV_ROLES=model_governance_reviewer python scripts/model_ops.py compare --candidate v_YYYYMMDD_HHMMSS
-AEGIS_DEV_ROLES=model_governance_reviewer python scripts/model_ops.py promote \
+AEGIS_DEV_ROLES=model_governance_reviewer python -m scripts.model_ops status
+AEGIS_DEV_ROLES=model_governance_reviewer python -m scripts.model_ops compare --candidate v_YYYYMMDD_HHMMSS
+AEGIS_DEV_ROLES=model_governance_reviewer python -m scripts.model_ops promote \
   --candidate v_YYYYMMDD_HHMMSS \
   --rationale "Candidate passed the approved development governance gates."
-AEGIS_DEV_ROLES=model_governance_reviewer python scripts/operational_feedback.py \
+AEGIS_DEV_ROLES=model_governance_reviewer python -m scripts.operational_feedback \
   --output reports/operational_feedback.json
 ```
 
@@ -212,19 +305,26 @@ Every path is env-overridable (`DBT_DB_PATH`, `MODELS_ARTIFACTS_DIR`,
 
 The image carries the dbt project, scripts and model artifacts, so `models_artifacts/`
 must exist before you build. One version is ~244 MB of joblib, deliberately not in git.
-`train_models.py` prunes superseded versions (`--keep`, default 1) so the image never
-accumulates dead ones:
+Registered candidates and archived champions are retained for review and rollback;
+the image includes every version in the build artifact directory. Use an isolated
+artifact store for fixture builds:
 
 ```bash
 dbt run --profiles-dir .
 python scripts/train_models.py
 docker build -t aegis-app:latest .
-docker run --rm -v "$PWD/aegis_db.duckdb:/app/aegis_db.duckdb" aegis-app:latest
+docker run --rm -e AEGIS_SECURITY_MODE=development \
+  -v "$PWD/aegis_db.duckdb:/app/aegis_db.duckdb" \
+  -v "$PWD/fraudTrain.csv:/app/fraudTrain.csv:ro" \
+  -v "$PWD/fraudTest.csv:/app/fraudTest.csv:ro" aegis-app:latest \
+  sh -c 'dbt run --profiles-dir . && python -m scripts.verify_pipeline'
 ```
 
-The DuckDB file and raw CSVs are data and are mounted at runtime. CI runs this whole
-sequence against the fixture dataset on every push, which is how it verifies the
-image is genuinely self-contained rather than relying on a bind mount. The image's
+The DuckDB file and raw CSVs are data and are mounted at runtime. Rebuilding dbt views
+inside the container replaces host-specific CSV paths; use a copy of the research
+database if you do not want to rebuild that file. CI separately trains fixture models,
+verifies the host pipeline, then checks the image's code and model loading without
+bind mounts. The image's
 command runs `scripts/verify_pipeline.py` and exits; it does **not** serve the
 Streamlit dashboard or expose a real-time scoring API.
 
@@ -234,7 +334,10 @@ Streamlit dashboard or expose a real-time scoring API.
 
 | Command | Purpose |
 |---|---|
-| `python scripts/evaluate.py --alert-budget 10` | Simple-baseline/base/ensemble comparison, day-block PR AUC confidence intervals, cost and capacity operating points, calibration, supported subgroup/time slices, and local batch latency. |
+| `python -m scripts.train_challengers` | Fit and register both calibrated challengers against an existing baseline. |
+| `python -m scripts.train_challengers --xgboost-85` | Register one 85% XGBoost candidate with Platt scaling and a workload-constrained threshold. |
+| `python -m scripts.benchmark_challengers --candidates XGB_ID RF_ID` | Verify both recorded comparisons, time the models and write the development benchmark. |
+| `python scripts/evaluate.py --alert-budget 10` | Evaluate the active detector, its component or raw scores, a logistic baseline, day-block intervals, cost, calibration, subgroups and latency. |
 | `python scripts/rolling_validate.py --folds 3 --fast` | Expanding-window retraining and validation of the complete ensemble. `--fast` reduces tree counts but preserves model structure. |
 | `python scripts/drift.py --fail-on-significant` | PSI + KS between the training and scoring windows, across all 19 model features. Exits non-zero on significant drift; runs as a gate in CI. Target encodings are compared on their serving-equivalent columns so the gate measures data, not encoding construction ([docs/target-encoding.md](docs/target-encoding.md)). |
 | `python scripts/calibration.py` | Brier, ECE/MCE and reliability, reported separately for the alerting region. |
@@ -244,25 +347,26 @@ Streamlit dashboard or expose a real-time scoring API.
 
 ### Threshold selection is a business decision
 
-`evaluate.py` costs a false negative at the fraud amount and a false positive at a
-configurable investigation cost (default $25). On the reused development split the
-F1-selected threshold is **not** cost- or capacity-optimal on development:
+`evaluate.py` assigns each missed fraud its transaction amount and charges a
+configurable review cost (default $25) for every alert. These are the original
+ensemble operating points with alert counts divided by 164 inclusive calendar
+days. The alternative thresholds were explored on the reused development window.
 
 | | Threshold | Alerts/day | Precision | Recall | Total cost |
 |---|---|---|---|---|---|
-| Current demo (F1 on calibration) | 0.7868 | 8.5 | 85.9% | 62.3% | $217,185 |
-| Capacity (10/day) | 0.5261 | 9.9 | 78.0% | 66.3% | $181,130 |
-| Cost-minimising | 0.0206 | 18.3 | 51.9% | 81.3% | **$120,024** |
+| Saved ensemble (F1 on calibration) | 0.7868 | 8.37 | 85.9% | 62.3% | $217,185 |
+| Historical capacity point | 0.5261 | 9.80 | 78.0% | 66.3% | $181,130 |
+| Cost-minimising | 0.0206 | 18.07 | 51.9% | 81.3% | **$120,024** |
 
 The lowest modeled cost requires more than twice the current alert volume. Which
 operating point is viable depends on staffing and loss assumptions, not AUC alone.
 
 ### Calibration
 
-Aggregate ECE remains deceptively small because almost every transaction scores near
-the floor. In the alerting region, development scores average 0.960 against an
-observed fraud rate of 0.859 (+10.1 points); the locked tail averages 0.950 against
-0.780 (+17.0 points). The score remains a ranking signal, not a calibrated probability.
+The ensemble's aggregate ECE is small because almost every transaction scores near
+the floor. Its flagged development transactions average 0.960 against an observed
+fraud rate of 0.859 (+10.1 points). The historical locked tail averaged 0.950
+against 0.780 (+17.0 points). Use the ensemble score for ranking.
 
 ### Drift monitoring
 
@@ -298,7 +402,7 @@ and the mechanism are in [docs/graph-features.md](docs/graph-features.md).
 | Job | What it does |
 |---|---|
 | Lint | `ruff check` on correctness rules only (F, E9, W6). Exists because dead code accumulated twice, including a function renamed at its definition but not its call site — which no test could catch, since nothing imports it. |
-| Unit tests | 135 pytest cases over model-governance authorization and report validation, paired comparison, operational-feedback semantics, trusted alert ingestion, the HTTP service contract, authentication modes, deny-by-default authorization, tenant-scoped transaction identity and legacy migration, prompt minimization, secret redaction, CI permissions/action runtimes, container hardening, PII masking, grounding, alert gates, the human-review state machine, evidence integrity/migration/archive receipts, temporal contracts, rolling splits, uncertainty/calibration helpers, drift statistics, fixture stability, and path resolution. |
+| Unit tests | Behavioral coverage of model governance, comparison evidence, inference validation, API authorization, case/evidence integrity, privacy, temporal splits, calibration, capacity, drift, and demonstration isolation. Also runs the synthetic end-to-end demo and dashboard interaction smoke test. |
 | dbt pipeline | Generates a small fixture dataset (`tests/fixtures/make_fixture.py`), runs the **real** dbt models and data tests against it — no 500 MB download — then runs the drift gate. |
 | Terraform | `fmt -check`, `init -backend=false`, `validate`. No AWS credentials, never touches remote state. |
 | Docker | Trains artifacts from the fixture, builds the image, and asserts it is self-contained — dbt project present, artifacts loadable, **with no bind mounts**. Regression guard: `.dockerignore` once excluded `models/`, `models_artifacts/` and the DuckDB file, and `docker-compose` bind-mounted the repo over `/app`, hiding it. |
@@ -311,7 +415,7 @@ without executing a single job.
 
 ## Data quality controls
 
-`dbt test` runs 15 checks. Five are worth calling out because they encode bugs
+`dbt test` runs 17 checks. Five are worth calling out because they encode bugs
 this project actually shipped:
 
 | Test | Guards against |
@@ -323,10 +427,11 @@ this project actually shipped:
 | `assert_no_degenerate_feature_scale` | Unstable early-history z-scores and divide-by-near-zero values reaching narrative prompts as facts. |
 
 `scripts/verify_pipeline.py` runs the same skew check plus an end-to-end pass:
-dbt tests → schema/row checks → inference bounds → narrative drafting on the
+dbt tests → schema/row checks → inference bounds → case/evidence integrity on the
 highest-scoring **alert** in the development window. If the sample contains no transaction
 above the threshold it fails rather than drafting from an ordinary one. This gate
-does not determine whether RGS has been reached.
+does not determine whether RGS has been reached. Add `--with-narrative` to explicitly
+invoke paid Bedrock drafting; the default verifier makes no cloud requests.
 
 ---
 
@@ -378,7 +483,7 @@ Read this before drawing conclusions from the metrics above.
   explicitly blocked from training-label use because RGS is not fraud, reviewed alerts
   are selected by the model, and disposition context is incomplete in the feature mart.
 - **Nothing is actually deployed.** CI builds and verifies the image on every push,
-  but promotion to AWS is a manual `deploy.sh` run, and the ECS service is defined
+  `bash deploy.sh --check` performs a local preflight, and the ECS service is defined
   with `desired_count = 0` — the local API exists, but the infrastructure is not
   serving traffic.
 
@@ -402,7 +507,13 @@ container exits after verification, and no load balancer or scoring endpoint exi
 - **VPC** with a public subnet, IGW and an egress-only security group.
 - **ECR** with scan-on-push and untagged-image expiry.
 - **ECS Fargate** cluster, task definition and service (`desired_count = 0`).
-- Remote state in S3 with DynamoDB locking.
+- Partial S3 backend configuration with DynamoDB locking. Supply your own settings
+  using `terraform/backend.hcl.example`; no account-specific state target is committed.
+
+`bash deploy.sh --apply-reference` explicitly provisions this dormant reference using
+your backend configuration. It can create paid resources and retention-locked objects;
+it does not make the application production-ready. Region/project variables are shared
+with Terraform and the ECS image tag records both the model version and Git revision.
 
 ---
 
@@ -444,6 +555,8 @@ scripts/
   model_ops.py         governed compare/promote/rollback/status CLI
   operational_feedback.py aggregate disposition monitoring (never training labels)
   audit_phase1.py      standalone data/artifact audit
+  narrative_rendering.py safe, limited HTML rendering for untrusted narrative drafts
+  demo.py               isolated synthetic reviewer demo with no cloud credentials
 tests/
   *.sql                dbt singular tests (causality, evaluation lock, skew, scale)
   unit/                pytest suite
@@ -471,9 +584,11 @@ service boundary is stable. Phase 5 (`0.6.0`) adds that FastAPI boundary, strict
 request/error contracts, request-scoped principal injection, and separate liveness /
 fail-closed readiness. It is locally runnable, not publicly deployed. See
 [docs/security-privacy.md](docs/security-privacy.md) and
-[docs/service-architecture.md](docs/service-architecture.md). The next priorities are
 [docs/service-architecture.md](docs/service-architecture.md). Phase 6 (`0.7.0`) adds
 candidate registration, paired champion comparison, authorized promotion, rollback,
 and aggregate analyst-disposition monitoring. Once the remaining application boundary
 is ready, the next priorities are Clerk integration and production deployment,
 observability, persistence, and recovery hardening.
+
+Release `0.8.0` audits and repairs these foundations and adds an isolated reviewer demo.
+See [the audit report](docs/audit-2026-09.md) for demonstrated fixes and remaining limits.

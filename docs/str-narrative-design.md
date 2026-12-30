@@ -68,49 +68,44 @@ the opposite of what review should incentivise.
 
 ## What replaced it
 
-`scripts/grounding.py` performs three checks and returns a structured
-`GroundingReport` rather than a pass/fail verdict.
+Sparkov prefixes every merchant with `fraud_`, including merchants in legitimate
+transactions. The narrative projection removes that leading marker before the
+Bedrock request and when preparing new draft metadata. The source merchant key
+stays intact for joins and scoring. The prompt instructs the model to use the
+merchant name for identification only.
 
-**1. Quantity traceability.** Every number in the narrative must appear in the
-payload handed to the model, or be arithmetic derived from it. The allowlist is
-built per-transaction and covers raw fields, model scores as probabilities and
-percentages, the masked PAN suffix, legitimate derivations (amount ÷ card mean,
-percentage above mean, z-score from amount/mean/std), and components of the
-transaction timestamp — including 12-hour renderings, since 23:04 properly appears
-as "11:04 PM". Matching uses a 1% relative tolerance. Statutory citations, list
-numbering and window constants (24, 7, 5) are excluded as structure, not claims.
+`scripts/grounding.py` returns a `GroundingReport` with the quantities it could
+trace, the ones it could not, and any claims about unavailable information.
 
-**2. Claims about unsupplied data.** Pattern checks for assertions the pipeline
-cannot support at all: prior transactions, travel-time inferences, device or IP
-telemetry, linked accounts, KYC records, case history, customer contact. These are
-fabrications regardless of how confidently they are phrased.
+1. **References.** The checker separates exact transaction references and merchant
+   names from quantities. It flags mismatched Sparkov or fixture references and
+   the reappearance of the dataset marker. A long run of digits inside the exact
+   supplied Sparkov hash survives card-number redaction. Other card numbers and
+   credentials still receive the usual redaction.
+2. **Dates and times.** The checker compares complete dates and clock readings
+   with the transaction timestamp. It accepts ISO dates, English month names and
+   abbreviations, and 12- or 24-hour clocks. For example, 13:08:46 can appear as
+   “1:08 p.m.”. If the draft includes seconds, they must also match.
+3. **Quantities.** Allowed values include the supplied figures, the masked card
+   suffix, scores and percentages, and selected calculations such as the ratio of
+   amount to card mean. The checker accepts explicit roundings, including the
+   six-decimal category risk shown in the prompt. It compares those values exactly.
+   It skips statutory citations, list numbering and named time windows.
+4. **Unsupported claims.** Patterns flag references to prior transactions, travel
+   times, device or IP telemetry, linked accounts, KYC records, case history and
+   customer contact. The checker does not grade hedging.
 
-**3. Advisory style note.** Vague hedging is still recorded, but it is an
-observation, not grounds to reject a draft.
-
-The system prompt was rewritten to match: it now forbids inventing figures,
-forbids referencing unsupplied data, forbids cross-window comparisons, and
-explicitly instructs the model to separate observation from inference and to avoid
-overstating certainty.
-
-Narratives that fail grounding are written to `compliance_logs/quarantine/` with the
-verdict attached, then raise. Nothing is silently dropped. Saved drafts carry the
-grounding verdict inline and remain unapproved and unsubmitted.
+Generation requests corrections up to three times. On save, the application
+checks the draft again and links the result to the active case as content-addressed
+`narrative_draft` or `narrative_quarantine` evidence. A failed check raises an error
+after preserving the rejected text and verdict. See [evidence integrity](evidence-integrity.md).
 
 ### Validation
 
-The checker was tested against known-bad and known-good narratives rather than
-assumed correct.
-
-On the hallucinating narrative above it flags exactly three items — the invented
-`67%`, the travel-time claim, and a fabricated reference to linked accounts — while
-correctly accepting `150-fold` (7500 ÷ 50, a legitimate derivation).
-
-On a real generated narrative it initially flagged six quantities, **all six of them
-validator bugs**: the masked PAN suffix, a correct `1,442%` increase over the card
-mean, ISO date fragments mis-parsed as negative numbers, and a 12-hour clock
-rendering. Each was fixed. The narrative now reports 26 grounded quantities and zero
-false positives.
+The regression tests cover a captured Bedrock request, saved case evidence,
+merchant names containing digits, transaction hashes, and natural date wording
+from historical drafts. They also check that a wrong date, an incorrect AM/PM
+period or an invented amount next to a valid reference fails review.
 
 ---
 
@@ -121,8 +116,8 @@ false positives.
   claim-level entailment checking, which this does not attempt.
 - **The unavailable-claims list is enumerated, not learned.** It catches the failure
   modes observed so far. A new phrasing will pass until the pattern is added.
-- **Tolerance is a trade-off.** The 1% relative window accepts rounding; it would
-  also accept a figure wrong by less than 1%.
+- **Date coverage is limited.** Use an ISO date or spell out the month. The checker
+  does not infer the order of ambiguous numeric dates or convert time zones.
 - **Integrity is locally verifiable, not independently guaranteed.** Phase 3 attaches
   drafts and quarantines to the case ledger with content hashes and verifies optional
   S3 checksum/version receipts. The chain has no external trust anchor, and local

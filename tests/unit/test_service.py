@@ -1,5 +1,9 @@
-from fastapi.testclient import TestClient
+from contextlib import ExitStack
 
+from fastapi.testclient import TestClient
+import pytest
+
+from scripts.case_management import CaseStore
 from scripts.security import (
     ALERT_INGESTOR,
     AUTHORIZED_RGS_REVIEWER,
@@ -20,12 +24,17 @@ def identity(subject="investigator-1", role=None, organization="org-a"):
     )
 
 
-def client(tmp_path, principal):
-    app = create_app(
-        principal_resolver=lambda _request: principal,
-        case_db_path=tmp_path / "cases.sqlite3",
-    )
-    return TestClient(app, raise_server_exceptions=False)
+@pytest.fixture
+def client(tmp_path):
+    with ExitStack() as stack:
+        def make(principal=None):
+            app = create_app(
+                principal_resolver=(lambda _request: principal) if principal is not None else None,
+                case_db_path=tmp_path / "cases.sqlite3",
+            )
+            return stack.enter_context(TestClient(app, raise_server_exceptions=False))
+
+        yield make
 
 
 def create_case(api, trans_num="txn-api"):
@@ -42,8 +51,39 @@ def create_case(api, trans_num="txn-api"):
     return response.json()
 
 
-def test_liveness_is_public_and_sets_security_headers(tmp_path):
-    api = client(tmp_path, identity())
+def test_store_is_initialized_once_and_never_caches_identity(tmp_path, monkeypatch):
+    path = tmp_path / "cases.sqlite3"
+    initialized = []
+    initialize = CaseStore._initialize
+
+    def track_initialization(store):
+        initialized.append(store.path)
+        initialize(store)
+
+    monkeypatch.setattr(CaseStore, "_initialize", track_initialization)
+    caller = identity()
+    app = create_app(principal_resolver=lambda _request: caller, case_db_path=path)
+    assert not path.exists()
+    with TestClient(app) as api:
+        assert initialized == [path]
+        assert api.get("/health/ready").status_code == 200
+        case = create_case(api)
+        caller = identity("outsider", organization="org-b")
+        assert api.get("/v1/cases").json()["items"] == []
+        assert api.get(f"/v1/cases/{case['case_id']}").status_code == 404
+        assert api.get("/health/ready").status_code == 200
+
+        path.unlink()
+        readiness = api.get("/health/ready")
+        assert readiness.status_code == 503
+        assert readiness.json()["checks"]["case_store"] is False
+        assert api.get("/health/live").status_code == 200
+        assert not path.exists()
+        assert initialized == [path]
+
+
+def test_liveness_is_public_and_sets_security_headers(client):
+    api = client(identity())
     response = api.get("/health/live", headers={"X-Request-ID": "test-request-1"})
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
@@ -52,8 +92,28 @@ def test_liveness_is_public_and_sets_security_headers(tmp_path):
     assert response.headers["x-content-type-options"] == "nosniff"
 
 
-def test_case_lifecycle_uses_request_scoped_principal_and_versions(tmp_path):
-    investigator_api = client(tmp_path, identity())
+@pytest.mark.parametrize("field,value", [
+    ("model_score", True), ("model_score", "0.91"), ("threshold", False),
+])
+def test_alert_request_rejects_coerced_scores(client, field, value):
+    api = client(identity())
+    payload = {"trans_num": "strict-alert", "model_score": 0.91,
+               "threshold": 0.8, "model_version": "v-api"}
+    payload[field] = value
+    assert api.post("/v1/cases", json=payload).status_code == 422
+    assert api.get("/v1/cases").json()["items"] == []
+
+
+def test_production_rejects_injected_development_identity(client, monkeypatch):
+    from scripts.security import local_development_principal
+    local_identity = local_development_principal()
+    api = client(local_identity)
+    monkeypatch.setenv("AEGIS_SECURITY_MODE", "production")
+    assert api.get("/v1/cases").status_code == 401
+
+
+def test_case_lifecycle_uses_request_scoped_principal_and_versions(client):
+    investigator_api = client(identity())
     case = create_case(investigator_api)
     started = investigator_api.post(
         f"/v1/cases/{case['case_id']}/review",
@@ -65,10 +125,7 @@ def test_case_lifecycle_uses_request_scoped_principal_and_versions(tmp_path):
     assert started.status_code == 200
     assert started.json()["status"] == "under_review"
 
-    reviewer_api = client(
-        tmp_path,
-        identity("reviewer-1", AUTHORIZED_RGS_REVIEWER),
-    )
+    reviewer_api = client(identity("reviewer-1", AUTHORIZED_RGS_REVIEWER))
     decided = reviewer_api.post(
         f"/v1/cases/{case['case_id']}/rgs-decision",
         json={
@@ -89,8 +146,8 @@ def test_case_lifecycle_uses_request_scoped_principal_and_versions(tmp_path):
     ]
 
 
-def test_investigator_cannot_record_rgs_decision(tmp_path):
-    api = client(tmp_path, identity())
+def test_investigator_cannot_record_rgs_decision(client):
+    api = client(identity())
     case = create_case(api)
     started = api.post(
         f"/v1/cases/{case['case_id']}/review",
@@ -114,17 +171,17 @@ def test_investigator_cannot_record_rgs_decision(tmp_path):
     }
 
 
-def test_cross_organization_case_is_not_exposed(tmp_path):
-    owner_api = client(tmp_path, identity(organization="org-a"))
+def test_cross_organization_case_is_not_exposed(client):
+    owner_api = client(identity(organization="org-a"))
     case = create_case(owner_api)
-    outsider_api = client(tmp_path, identity("outsider-1", organization="org-b"))
+    outsider_api = client(identity("outsider-1", organization="org-b"))
     response = outsider_api.get(f"/v1/cases/{case['case_id']}")
     assert response.status_code == 404
     assert "org-a" not in response.text
 
 
-def test_stale_expected_version_has_stable_conflict_contract(tmp_path):
-    api = client(tmp_path, identity())
+def test_stale_expected_version_has_stable_conflict_contract(client):
+    api = client(identity())
     case = create_case(api)
     first = api.post(
         f"/v1/cases/{case['case_id']}/review",
@@ -145,8 +202,8 @@ def test_stale_expected_version_has_stable_conflict_contract(tmp_path):
     assert stale.json()["error"]["code"] == "version_conflict"
 
 
-def test_unknown_request_fields_and_non_boolean_decision_are_rejected(tmp_path):
-    api = client(tmp_path, identity())
+def test_unknown_request_fields_and_non_boolean_decision_are_rejected(client):
+    api = client(identity())
     invalid_case = api.post(
         "/v1/cases",
         json={
@@ -179,12 +236,9 @@ def test_unknown_request_fields_and_non_boolean_decision_are_rejected(tmp_path):
     assert invalid_bool.status_code == 422
 
 
-def test_production_without_verified_adapter_is_not_ready(tmp_path, monkeypatch):
+def test_production_without_verified_adapter_is_not_ready(client, monkeypatch):
     monkeypatch.setenv("AEGIS_SECURITY_MODE", "production")
-    api = TestClient(
-        create_app(case_db_path=tmp_path / "cases.sqlite3"),
-        raise_server_exceptions=False,
-    )
+    api = client()
     assert api.get("/health/live").status_code == 200
     readiness = api.get("/health/ready")
     assert readiness.status_code == 503
@@ -195,16 +249,16 @@ def test_production_without_verified_adapter_is_not_ready(tmp_path, monkeypatch)
     assert protected.json()["error"]["code"] == "identity_adapter_unavailable"
 
 
-def test_openapi_describes_the_case_service_boundary(tmp_path):
-    api = client(tmp_path, identity())
+def test_openapi_describes_the_case_service_boundary(client):
+    api = client(identity())
     schema = api.get("/openapi.json").json()
-    assert schema["info"]["version"] == "0.7.0"
+    assert schema["info"]["version"] == "0.8.0"
     assert "/v1/cases/{case_id}/rgs-decision" in schema["paths"]
     assert not any("submit" in path or "file" in path for path in schema["paths"])
 
 
-def test_case_creation_requires_verified_alert_ingestor_role(tmp_path):
-    api = client(tmp_path, identity(role=INVESTIGATOR))
+def test_case_creation_requires_verified_alert_ingestor_role(client):
+    api = client(identity(role=INVESTIGATOR))
     response = api.post(
         "/v1/cases",
         json={
@@ -217,7 +271,7 @@ def test_case_creation_requires_verified_alert_ingestor_role(tmp_path):
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "permission_denied"
 
-    ingestor_api = client(tmp_path, identity("ingestor-1", role=ALERT_INGESTOR))
+    ingestor_api = client(identity("ingestor-1", role=ALERT_INGESTOR))
     assert create_case(ingestor_api, "trusted-ingestor-alert")["trans_num"] == (
         "trusted-ingestor-alert"
     )

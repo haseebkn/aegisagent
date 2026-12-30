@@ -5,6 +5,14 @@ application factory; `scripts/case_management.py` remains the source of workflow
 authorization, organization-isolation, evidence, and concurrency rules. Streamlit,
 the CLI, and HTTP therefore cannot acquire different regulatory policy by accident.
 
+## Case database lifecycle
+
+Each FastAPI worker initializes the SQLite schema during application startup.
+Streamlit caches the store by database path after its first use. Each operation
+opens its own connection and receives the current caller's identity. If the
+database disappears, readiness returns HTTP 503 and leaves the file missing.
+Restore the case data before restarting the service.
+
 ## Identity boundary
 
 `create_app(principal_resolver=...)` accepts a request-scoped resolver that must return
@@ -62,7 +70,13 @@ model versions and presenting them as model output.
 
 ## Deployment boundary and deferrals
 
-Docker Compose runs this API for local demonstration. The image itself still defaults
+Docker Compose runs the API at `127.0.0.1:8002` and the dashboard at
+`127.0.0.1:8502` for local demonstration. Their ports can be overridden with
+`AEGIS_API_PORT` and `AEGIS_DASHBOARD_PORT`; both share the case store and image.
+The shared `aegis_case_data` volume supports the non-root case/evidence permissions
+on Docker Desktop and persists through container recreation. Direct Python runs
+use the existing host `compliance_logs/` directory independently.
+The image itself still defaults
 to the batch verifier used by the existing ECS reference task. Terraform does not
 expose the API, and no claim is made that it is deployed.
 

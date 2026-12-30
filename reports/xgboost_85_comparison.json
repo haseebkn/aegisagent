@@ -1,0 +1,256 @@
+{
+  "bootstrap_samples": 500,
+  "candidate": {
+    "alert_region": {
+      "gap": 0.01247779277779204,
+      "mean_score": 0.9546404080334501,
+      "observed_rate": 0.942162615255658
+    },
+    "alerts": 1193,
+    "alerts_per_day": 7.274390243902439,
+    "brier": 0.0015345029088135948,
+    "ece": 0.00030786153183105287,
+    "fraud_amount_captured": 690115.32,
+    "fraud_amount_recall": 0.6942306359019504,
+    "fraud_amount_total": 994072.12,
+    "mce": 0.0707228582470637,
+    "pr_auc": 0.825128543702549,
+    "precision": 0.942162615255658,
+    "recall": 0.5943945002644103,
+    "reliability_uniform": [
+      {
+        "bin": 0,
+        "count": 414154,
+        "gap": -0.00016468536695297715,
+        "lower": 0.0,
+        "mean_predicted": 0.0006586798546795557,
+        "observed_rate": 0.0008233652216325328,
+        "upper": 0.1
+      },
+      {
+        "bin": 1,
+        "count": 555,
+        "gap": 0.012351512517398161,
+        "lower": 0.1,
+        "mean_predicted": 0.1420812422471279,
+        "observed_rate": 0.12972972972972974,
+        "upper": 0.2
+      },
+      {
+        "bin": 2,
+        "count": 255,
+        "gap": 0.020906563799456657,
+        "lower": 0.2,
+        "mean_predicted": 0.24443597556416255,
+        "observed_rate": 0.2235294117647059,
+        "upper": 0.30000000000000004
+      },
+      {
+        "bin": 3,
+        "count": 177,
+        "gap": 0.06586409144661831,
+        "lower": 0.30000000000000004,
+        "mean_predicted": 0.348349967152833,
+        "observed_rate": 0.2824858757062147,
+        "upper": 0.4
+      },
+      {
+        "bin": 4,
+        "count": 160,
+        "gap": 0.04733535649513276,
+        "lower": 0.4,
+        "mean_predicted": 0.4473353564951328,
+        "observed_rate": 0.4,
+        "upper": 0.5
+      },
+      {
+        "bin": 5,
+        "count": 136,
+        "gap": -0.00464895506415286,
+        "lower": 0.5,
+        "mean_predicted": 0.5468216331711413,
+        "observed_rate": 0.5514705882352942,
+        "upper": 0.6000000000000001
+      },
+      {
+        "bin": 6,
+        "count": 110,
+        "gap": 0.03842375152577271,
+        "lower": 0.6000000000000001,
+        "mean_predicted": 0.6475146606166818,
+        "observed_rate": 0.6090909090909091,
+        "upper": 0.7000000000000001
+      },
+      {
+        "bin": 7,
+        "count": 101,
+        "gap": -0.0707228582470637,
+        "lower": 0.7000000000000001,
+        "mean_predicted": 0.751059319970758,
+        "observed_rate": 0.8217821782178217,
+        "upper": 0.8
+      },
+      {
+        "bin": 8,
+        "count": 169,
+        "gap": 0.04529785913289708,
+        "lower": 0.8,
+        "mean_predicted": 0.850031586943548,
+        "observed_rate": 0.8047337278106509,
+        "upper": 0.9
+      },
+      {
+        "bin": 9,
+        "count": 972,
+        "gap": 0.009293327830274145,
+        "lower": 0.9,
+        "mean_predicted": 0.9825443566368585,
+        "observed_rate": 0.9732510288065843,
+        "upper": 1.0
+      }
+    ],
+    "roc_auc": 0.9940776655282568,
+    "threshold": 0.7525605458711468
+  },
+  "candidate_manifest_sha256": "2b964d076cbe9eaa04f8bc44d63aaafb19836365815ac3a9c7d4128056461368",
+  "candidate_version": "v_20261230_194441_572771_xgboost85",
+  "caveat": "Eligibility is a development-window governance gate, not evidence of external validity or authorization for automatic promotion.",
+  "champion": {
+    "alert_region": {
+      "gap": 0.1008125158172326,
+      "mean_score": 0.9595160846446179,
+      "observed_rate": 0.8587035688273853
+    },
+    "alerts": 1373,
+    "alerts_per_day": 8.371951219512194,
+    "brier": 0.0019801995305430754,
+    "ece": 0.0008152023728200494,
+    "fraud_amount_captured": 811212.27,
+    "fraud_amount_recall": 0.8160497147832695,
+    "fraud_amount_total": 994072.12,
+    "mce": 0.361523539340909,
+    "pr_auc": 0.7765883308817295,
+    "precision": 0.8587035688273853,
+    "recall": 0.6234796404019037,
+    "reliability_uniform": [
+      {
+        "bin": 0,
+        "count": 414634,
+        "gap": 0.00016167674506399545,
+        "lower": 0.0,
+        "mean_predicted": 0.0012903830257838592,
+        "observed_rate": 0.0011287062807198637,
+        "upper": 0.1
+      },
+      {
+        "bin": 1,
+        "count": 219,
+        "gap": -0.14729586522948204,
+        "lower": 0.1,
+        "mean_predicted": 0.14494157769289237,
+        "observed_rate": 0.2922374429223744,
+        "upper": 0.2
+      },
+      {
+        "bin": 2,
+        "count": 129,
+        "gap": -0.05591583701822883,
+        "lower": 0.2,
+        "mean_predicted": 0.24640974437712,
+        "observed_rate": 0.3023255813953488,
+        "upper": 0.30000000000000004
+      },
+      {
+        "bin": 3,
+        "count": 102,
+        "gap": 0.025042989417255135,
+        "lower": 0.30000000000000004,
+        "mean_predicted": 0.34857240118196103,
+        "observed_rate": 0.3235294117647059,
+        "upper": 0.4
+      },
+      {
+        "bin": 4,
+        "count": 80,
+        "gap": 0.12263438714147934,
+        "lower": 0.4,
+        "mean_predicted": 0.44763438714147935,
+        "observed_rate": 0.325,
+        "upper": 0.5
+      },
+      {
+        "bin": 5,
+        "count": 76,
+        "gap": 0.26068083628488536,
+        "lower": 0.5,
+        "mean_predicted": 0.5501545204954117,
+        "observed_rate": 0.2894736842105263,
+        "upper": 0.6000000000000001
+      },
+      {
+        "bin": 6,
+        "count": 89,
+        "gap": 0.3175247033600807,
+        "lower": 0.6000000000000001,
+        "mean_predicted": 0.654603355045474,
+        "observed_rate": 0.33707865168539325,
+        "upper": 0.7000000000000001
+      },
+      {
+        "bin": 7,
+        "count": 101,
+        "gap": 0.361523539340909,
+        "lower": 0.7000000000000001,
+        "mean_predicted": 0.7476621532022951,
+        "observed_rate": 0.38613861386138615,
+        "upper": 0.8
+      },
+      {
+        "bin": 8,
+        "count": 131,
+        "gap": 0.3259921422502271,
+        "lower": 0.8,
+        "mean_predicted": 0.8527096995021355,
+        "observed_rate": 0.5267175572519084,
+        "upper": 0.9
+      },
+      {
+        "bin": 9,
+        "count": 1228,
+        "gap": 0.07622503471908337,
+        "lower": 0.9,
+        "mean_predicted": 0.9728048392793439,
+        "observed_rate": 0.8965798045602605,
+        "upper": 1.0
+      }
+    ],
+    "roc_auc": 0.9905048269890213,
+    "threshold": 0.7867728201900389
+  },
+  "champion_manifest_sha256": "a792508dc10d6380a9441e6671e6e269369f04f42a09d6b97d5768524a964efe",
+  "champion_version": "v_20260828_002211",
+  "eligible": false,
+  "evaluation_data_sha256": "25c3e738eb86a58871bb531cdc8d847abda1732aa91fbc5e59759f9a9a5cc9b5",
+  "evaluation_role": "development_holdout",
+  "gates": {
+    "alert_capacity": true,
+    "calibration_noninferiority": true,
+    "paired_pr_auc_noninferiority": true,
+    "recall_noninferiority": false
+  },
+  "historically_pristine": false,
+  "paired_pr_auc_delta_ci_95": [
+    0.03728942931920355,
+    0.05917431936065304
+  ],
+  "policy": {
+    "brier_tolerance": 0.0001,
+    "max_alerts_per_day": 10.0,
+    "max_relative_brier_increase": 0.05,
+    "noninferiority_margin": 0.01,
+    "recall_tolerance": 0.02
+  },
+  "positives": 1891,
+  "rows": 416789,
+  "schema_version": 1
+}

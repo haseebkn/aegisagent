@@ -57,6 +57,57 @@ def test_narrative_projection_is_a_strict_allowlist():
     assert not (set(minimized) & PROHIBITED_EXTERNAL_FIELDS)
 
 
+def test_only_the_leading_dataset_marker_is_removed_from_merchant_names():
+    for raw, expected in (
+        ("fraud_Merchant_12", "Merchant_12"),
+        ("Merchant_12", "Merchant_12"),
+        ("Shop_fraud_services", "Shop_fraud_services"),
+        (None, None),
+    ):
+        txn = {"merchant": raw}
+        assert minimize_for_narrative(txn)["merchant"] == expected
+        assert txn["merchant"] == raw
+
+
+def test_bedrock_uses_clean_merchant_and_accepts_its_own_prompt_facts_first_try():
+    txn = {
+        **sensitive_transaction(), "trans_num": "abcd1234567890123456efabcdefabcd",
+        "merchant": "fraud_Merchant_12", "trans_date_trans_time": "2020-06-21 13:08:46",
+        "category_risk": 0.00578941,
+    }
+    draft = (
+        f"Transaction {txn['trans_num']} at Merchant_12 on June 21, 2020, "
+        "at 1:08 p.m. had category risk 0.005789."
+    )
+    requests = []
+
+    class EchoClient:
+        def invoke_model(self, *, modelId, body):
+            requests.append(json.loads(body))
+            return {"body": io.BytesIO(json.dumps({"content": [{"text": draft}]}).encode())}
+
+    result = sar_agent.generate_sar_narrative(txn, 0.1, 0.2, 0.3, 0.9, client=EchoClient())
+    assert result == draft
+    assert len(requests) == 1
+    assert "fraud_" not in json.dumps(requests)
+    prompt = requests[0]["messages"][0]["content"][0]["text"]
+    assert "Merchant: Merchant_12 (Category: shopping_net)" in prompt
+    assert "Transaction Category Risk: 0.005789" in prompt
+    assert txn["merchant"] == "fraud_Merchant_12"
+
+
+def test_single_model_prompt_only_includes_the_calibrated_score(monkeypatch):
+    client = CapturingBedrockClient()
+    monkeypatch.setattr(
+        sar_agent, "check_narrative",
+        lambda *args: SimpleNamespace(ok=True, summary=lambda: "fixture"),
+    )
+    sar_agent.generate_sar_narrative(sensitive_transaction(), None, None, None, .75, client=client)
+    prompt = client.body["messages"][0]["content"][0]["text"]
+    assert "Calibrated single-model score: 0.7500" in prompt
+    assert all(label not in prompt for label in ("Model 2", "Model 3", "Model 4", "Stacked ranking"))
+
+
 def test_bedrock_request_excludes_direct_and_location_identifiers(monkeypatch):
     client = CapturingBedrockClient()
     monkeypatch.setattr(
@@ -93,3 +144,17 @@ def test_log_redaction_removes_credentials_bearer_tokens_and_pan():
     assert "abc.def.ghi" not in redacted
     assert "4111-1111-1111-1111" not in redacted
     assert redacted.count("[REDACTED") >= 3
+
+
+def test_only_the_supplied_hash_is_preserved_during_pan_redaction():
+    reference = "abcd1234567890123456efabcdefabcd"
+    other = "bbbb1234567890123456efabcdefabcd"
+    pan = "4111111111111111"
+    text = f"{pan} {reference} {pan} {other} api_key={reference}"
+    result = redact_sensitive_text(text, transaction_id=reference)
+    assert result.count(reference) == 1
+    assert other not in result and pan not in result
+    assert result.count("[REDACTED_PAN]") == 3
+    assert "api_key=[REDACTED]" in result
+    assert reference not in redact_sensitive_text(reference)
+    assert pan not in redact_sensitive_text(pan, transaction_id=pan)
