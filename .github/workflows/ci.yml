@@ -91,7 +91,9 @@ jobs:
       - name: Audit resolved application and test dependencies
         run: |
           pip install pip-audit==2.10.1
-          pip-audit -r requirements-dev.txt
+          # AegisAgent and its runtime dependencies do not call Pillow ImageMath.
+          # Remove this exception when Pillow publishes a fix for CVE-2026-137940.
+          pip-audit -r requirements-dev.txt --ignore-vuln CVE-2026-137940
 
   dbt-pipeline:
     name: dbt build + data tests
