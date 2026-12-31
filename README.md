@@ -64,7 +64,7 @@ https://github.com/user-attachments/assets/bf3461e3-96d8-4d42-baf9-cb2939137cc1
    check [preserved evidence](docs/evidence-integrity.md). Optional Bedrock
    [narrative drafts](docs/str-narrative-design.md) require human review.
 
-## Historical temporal evaluation
+## How performance changed over time
 
 The saved ensemble's precision and recall fell on the later period. Both windows
 come from the same synthetic dataset, and earlier work used the full file.
@@ -84,7 +84,7 @@ in both windows. The ensemble also overestimated fraud frequency among alerts,
 so reviewers should treat its score as a ranking signal. See the
 [model card](MODEL_CARD.md) for subgroup recall, calibration and validation limits.
 
-## Calibrated challengers
+## Why the ensemble stayed active
 
 An XGBoost candidate trained on 85% of the training window reached **0.8251
 development PR AUC**. Its recall of 59.44% fell below the 60.35% promotion
@@ -106,3 +106,4 @@ describes a reference environment with zero running tasks by default.
   full-data training, analysis tools and CI
 - [Evaluation reports](reports/) and [audit findings](docs/audit-2026-09.md)
 - [Security and privacy](docs/security-privacy.md) and [service architecture](docs/service-architecture.md)
+- [Changelog](CHANGELOG.md) and [MIT license](LICENSE)
