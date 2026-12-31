@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Scope dashboard actions to the displayed case, reviewer and version. Require an
+  explicit decision and block review actions on a mismatched model result.
+- Read case history and evidence in one snapshot and report malformed metadata
+  as an integrity failure.
+- Authorize each drafting request before contacting the provider. Screen free
+  text for embedded card numbers, flag refusals and filing decisions, and show
+  failed drafts as quarantine candidates.
+- Recheck development data at model promotion. Exclude same-time labels from
+  target encodings and use frozen category risk for the drift interaction.
+- Apply separate reporting minimums to dispositions and timed reviews. Validate
+  both ensemble and single-detector bundles in the local deployment check.
+- Check purchase amounts, card averages and distances against their labels
+  and units in narrative drafts. Request corrections for misplaced figures
+  and quarantine drafts that still fail review on save.
+- Add the MIT license and move detailed setup and analysis instructions
+  into the technical reference.
 - Initialize the case database at API startup and reuse the store across
   dashboard reruns. Keep identities request-scoped and readiness checks read-only.
 - Limit Brier-score deterioration to the smaller of 5% of the champion score

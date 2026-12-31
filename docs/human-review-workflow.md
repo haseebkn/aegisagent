@@ -38,6 +38,23 @@ it is not evidence that an STR was prepared or transmitted.
 - An expected-version check prevents a stale browser or CLI invocation from
   overwriting a newer transition.
 
+## Reviewing a case in the dashboard
+
+The dashboard displays the case, history and evidence inventory from one database
+snapshot. The assignment rationale, disposition, decision rationale and unsaved
+narrative belong to the selected transaction, reviewer, role and case version.
+Changing any of these clears the draft inputs. A fresh disposition form has no
+default decision. The authorized reviewer must explicitly choose an outcome.
+
+If the case changes while the screen is open, the dashboard discards the pending
+action. Select **Review updated case**, check the latest history and evidence,
+then enter a fresh rationale. A write that races with the final submission still
+has to pass the database version check.
+
+When the active model version, score or threshold differs from the recorded alert,
+the dashboard shows both results and keeps the case read-only. Restore the
+recorded result before assigning the case, drafting evidence or saving a decision.
+
 ## Persistence and interfaces
 
 `scripts/case_management.py` stores the current case projection and its event history

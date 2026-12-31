@@ -196,6 +196,74 @@ def test_event_tampering_is_detected(active_case):
     assert "Event 2 content hash does not match" in result["issues"]
 
 
+def test_verification_reads_one_snapshot_during_attachment(active_case, monkeypatch):
+    store, case, evidence_store = active_case
+    receipt = evidence_store.preserve_text(
+        case_id=case.case_id, evidence_type="model_observation", content="concurrent evidence"
+    )
+    # WAL lets a second connection commit between the history and inventory
+    # reads without forcing either side to wait or relying on thread timing.
+    with store._connect() as con:
+        assert con.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    decode_event = store._event
+
+    def attach_during_read(row):
+        monkeypatch.setattr(store, "_event", decode_event)
+        store.attach_evidence(
+            case.case_id,
+            receipt=receipt,
+            actor="investigator-17",
+            actor_role=ReviewerRole.INVESTIGATOR,
+            expected_version=case.version,
+        )
+        return decode_event(row)
+
+    monkeypatch.setattr(store, "_event", attach_during_read)
+    during = store.verify_integrity(case.case_id)
+    assert during["ok"] and during["case_version"] == case.version
+    assert during["events_verified"] == 2 and during["evidence_verified"] == 0
+    after = store.verify_integrity(case.case_id)
+    assert after["ok"] and after["case_version"] == case.version + 1
+    assert after["events_verified"] == 3 and after["evidence_verified"] == 1
+
+
+@pytest.mark.parametrize("raw", ["{", "[]", "null", '{"identity": 7}', '{"x":NaN}'])
+def test_malformed_event_metadata_fails_verification(active_case, raw):
+    store, case, _ = active_case
+    with store._connect() as con:
+        con.execute(
+            "UPDATE case_events SET metadata_json = ? WHERE case_id = ? AND sequence = 1",
+            (raw, case.case_id),
+        )
+    report = store.verify_integrity(case.case_id)
+    assert not report["ok"] and report["case_version"] == case.version
+    assert report["events_verified"] == report["evidence_verified"] == 0
+    assert "Event 1 metadata" in report["issues"][0]
+
+
+@pytest.mark.parametrize("raw", ["", "{", "[]", "null", '{"verified": "false"}'])
+def test_malformed_archive_receipt_fails_verification(active_case, raw):
+    store, case, evidence_store = active_case
+    receipt = evidence_store.preserve_text(
+        case_id=case.case_id, evidence_type="model_observation", content="original"
+    )
+    store.attach_evidence(
+        case.case_id,
+        receipt=receipt,
+        actor="investigator-17",
+        actor_role=ReviewerRole.INVESTIGATOR,
+        expected_version=case.version,
+    )
+    with store._connect() as con:
+        con.execute(
+            "UPDATE case_evidence SET archive_receipt_json = ? WHERE evidence_id = ?",
+            (raw, receipt.evidence_id),
+        )
+    report = store.verify_integrity(case.case_id)
+    assert not report["ok"] and not report["chain_head"]
+    assert f"Evidence {receipt.evidence_id} archive receipt" in report["issues"][0]
+
+
 def test_reopening_store_does_not_resign_events_with_erased_hashes(active_case):
     store, case, _ = active_case
     original_head = store.history(case.case_id)[-1].event_hash
@@ -335,7 +403,8 @@ def test_evidence_uses_the_same_merchant_and_facts_as_generation(active_case):
     }
     path = sar_agent.save_sar_report(
         txn, 0.1, 0.2, 0.3, case.model_score,
-        "June 21, 2020 at 1:08 p.m. at Merchant_12. Category risk 0.005789.",
+        "WHO\nMasked cardholder.\nWHAT\nPurchase.\nWHEN\nJune 21, 2020 at 1:08 p.m.\n"
+        "WHERE\nAt Merchant_12.\nWHY\nCategory risk 0.005789.\nHOW\nModel alert.",
         case_id=case.case_id, model_version=case.model_version,
         actor="investigator-17", actor_role=ReviewerRole.INVESTIGATOR,
         expected_case_version=case.version, case_store=store, evidence_store=evidence_store,
@@ -349,13 +418,23 @@ def test_evidence_uses_the_same_merchant_and_facts_as_generation(active_case):
     assert store.verify_integrity(case.case_id)["ok"]
 
 
-def test_reintroduced_merchant_marker_is_preserved_only_as_quarantine(active_case):
+@pytest.mark.parametrize("facts, draft, reason", [
+    ({}, None, "no draft content"),
+    ({}, 7, "no draft content"),
+    ({}, "WHO\nMasked cardholder", "nonempty sections"),
+    ({}, "I cannot assist with this request.", "refusal"),
+    ({}, "RGS has been reached. An STR must be filed.", "RGS determination"),
+    ({"merchant": "fraud_Merchant_12"},
+     'The merchant name prefix "fraud_" indicates elevated risk.', "dataset marker"),
+    ({"amt": 912.45, "distance_km": 78.31},
+     "The purchase of $78.31 occurred 912.45 km from home.", "ungrounded"),
+])
+def test_invalid_draft_is_preserved_only_as_quarantine(active_case, facts, draft, reason):
     store, case, evidence_store = active_case
-    with pytest.raises(ValueError, match="dataset marker"):
+    with pytest.raises(ValueError, match=reason):
         sar_agent.save_sar_report(
-            {"trans_num": case.trans_num, "merchant": "fraud_Merchant_12"},
-            0.1, 0.2, 0.3, case.model_score,
-            'The merchant name prefix "fraud_" indicates elevated risk.',
+            {"trans_num": case.trans_num, **facts},
+            0.1, 0.2, 0.3, case.model_score, draft,
             case_id=case.case_id, model_version=case.model_version,
             actor="investigator-17", actor_role=ReviewerRole.INVESTIGATOR,
             expected_case_version=case.version, case_store=store, evidence_store=evidence_store,
@@ -374,7 +453,7 @@ def test_narrative_or_quarantine_is_always_linked_to_case(
     monkeypatch.setattr(
         sar_agent,
         "check_narrative",
-        lambda *args: SimpleNamespace(ok=grounded, summary=lambda: "test grounding verdict"),
+        lambda *args, **kwargs: SimpleNamespace(ok=grounded, summary=lambda: "test grounding verdict"),
     )
     kwargs = dict(
         txn={"trans_num": case.trans_num, "amt": 10.0},
@@ -455,7 +534,7 @@ def test_narrative_uses_explicit_principal_for_lookup_and_attachment(tmp_path, m
     )
     monkeypatch.setattr(
         sar_agent, "check_narrative",
-        lambda *args: SimpleNamespace(ok=True, summary=lambda: "grounded"),
+        lambda *args, **kwargs: SimpleNamespace(ok=True, summary=lambda: "grounded"),
     )
     sar_agent.save_sar_report(
         {"trans_num": case.trans_num, "amt": 10.0}, 0.1, 0.2, 0.3, case.model_score,

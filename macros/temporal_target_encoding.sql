@@ -1,10 +1,8 @@
 {#
     Prequential, smoothed target encoding.
 
-    For a training row, only labels from rows ordered strictly before it may enter
-    the feature. The prior also evolves using earlier rows only. This is causal in
-    event time (with trans_num as a deterministic tie-breaker) and invariant to any
-    mutation of later labels.
+    Both the level history and the global prior use strictly earlier timestamps.
+    A transaction ID cannot establish which labels were available at a tied time.
 
         risk = (prior_level_fraud + m * prior_global_rate)
                / (prior_level_count + m)
@@ -19,17 +17,14 @@
 {{ name }}_history AS (
     SELECT
         trans_num,
-        SUM(is_fraud) OVER (
-            PARTITION BY {{ key_col }}
-            ORDER BY trans_date_trans_time, trans_num
-            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-        ) AS level_fraud_prior,
-        COUNT(*) OVER (
-            PARTITION BY {{ key_col }}
-            ORDER BY trans_date_trans_time, trans_num
-            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-        ) AS level_count_prior
+        SUM(is_fraud) OVER prior_times AS level_fraud_prior,
+        COUNT(*) OVER prior_times AS level_count_prior
     FROM train_temporal
+    WINDOW prior_times AS (
+        PARTITION BY {{ key_col }}
+        ORDER BY trans_date_trans_time
+        GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+    )
 ),
 
 {{ name }}_totals AS (

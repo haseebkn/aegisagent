@@ -34,6 +34,51 @@ def test_payload_figures_are_grounded():
     assert len(r.grounded) >= 2
 
 
+@pytest.mark.parametrize("draft", [
+    "The purchase of $993.55 occurred 39.93 km from home, against a 90-day average of $64.42.",
+    "A $993.55 purchase was 39.9 kilometres away. The card mean was $64.42.",
+    "Amount: $993.55. Distance from home: 39.93km. Card Mean Transaction: $64.42.",
+    "The amount was $929.13 above the mean.",
+    "The purchase exceeded the card mean by $929.13.",
+    "The amount was 8.64 standard deviations above the mean.",
+    "The $64.42 average was exceeded by a $993.55 transaction.",
+    "$993.55 was the purchase amount. $64.42 was the average.",
+])
+def test_money_and_distance_in_context(draft):
+    report = check(draft)
+    assert report.ok, report.summary()
+
+
+@pytest.mark.parametrize("draft, misplaced", [
+    ("The purchase of $39.93 occurred 993.55 km from home.", ["$39.93", "993.55"]),
+    ("The purchase of $64.42 exceeded the 90-day average of $993.55.", ["$64.42", "$993.55"]),
+    ("The cardholder spent $39.93.", ["$39.93"]),
+    ("Amount: 39.93. Distance from home: 993.55.", ["39.93", "993.55"]),
+    ("A $64.42 purchase was 993.55 kilometers away.", ["$64.42", "993.55"]),
+    ("The 90-day mean transaction amount was $993.55.", ["$993.55"]),
+    ("Recorded 64.42km away.", ["64.42"]),
+    ("The merchant was 6 km away.", ["6"]),
+    ("The figure was $39.93.", ["$39.93"]),
+    ("The transaction was CAD 39.93.", ["39.93"]),
+    ("$64.42 was the purchase amount. $993.55 was the average.", ["$64.42", "$993.55"]),
+    ("The amount was $993.55 above the mean.", ["$993.55"]),
+])
+def test_real_figures_used_for_the_wrong_measurement_fail(draft, misplaced):
+    report = check(draft)
+    assert not report.ok
+    assert report.ungrounded == misplaced
+
+
+def test_matching_values_are_valid_but_missing_fields_and_precision_collisions_fail():
+    txn = {**TXN, "amt": 39.93}
+    assert check_narrative("A $39.93 purchase 39.93km away.", txn, *SCORES).ok
+    txn["distance_km"] = 39.934
+    assert check_narrative("39.93 km away.", txn, *SCORES).ok
+    assert not check_narrative("40.00 km away.", {**txn, "amt": 40}, *SCORES).ok
+    del txn["distance_km"]
+    assert not check_narrative("39.93 km away.", txn, *SCORES).ok
+
+
 def test_derived_ratio_is_grounded():
     # 993.55 / 64.42 = 15.42x, and 1442% above the mean. Both are legitimate.
     r = check("The amount is 15.42 times the cardholder mean, 1442% above it.")
@@ -158,3 +203,76 @@ def test_correction_prompt_names_the_problems():
     prompt = correction_prompt(r)
     assert "67" in prompt
     assert "reasonable grounds to suspect" in prompt.lower()
+
+
+@pytest.mark.parametrize("draft, valid", [
+    ("**Amount**: **912.45**. Distance: **78.31** km.", True),
+    ("The amount was **78.31**, distance **912.45** km.", False),
+    ("The amount was __78.31__, distance __912.45__ km.", False),
+    ("The transaction was **$64.20**, with an average of **$912.45**.", False),
+    ("The average purchase amount was **$64.20**.", True),
+    ("The amount was $848.25 above the mean.", True),
+    ("The amount was $848.25 below the mean.", False),
+    ("The purchase was 848.25 dollars lower than the average.", False),
+    ("The purchase fell short of the mean by $848.25.", False),
+    ("The average was $848.25 below the purchase.", True),
+    ("The average exceeded the transaction amount by $848.25.", False),
+    ("Distance from home: $78.31.", False),
+    ("Recorded 78.31 miles from home.", False),
+    ("Recorded 78.31 kilometers from home.", True),
+    ("The purchase was 78.31 times the average.", False),
+    ("**27** transactions in **24 hours** and **3** transactions in **7 days**.", False),
+    ("3 transactions over the past 24 hours and 27 in the last 7 days.", True),
+    ("24-hour transaction count: 27. 7-day transaction count: 3.", False),
+    ("Card 24h Transaction Velocity: 3. Card 7d Transaction Velocity: 27.", True),
+    ("Transaction category risk: 0.015. Model score: 98.68%.", True),
+    ("The model score is 78.31%.", False),
+    ("The model score is 0.015.", False),
+    ("The category risk score is 0.9868.", False),
+    ("A z-score of 0.9868.", False),
+    ("Model 2 (Geographic) score: 0.9999. Model 4 (Velocity) score: 1.", True),
+    ("Model 2 (Geographic) score: 0.9868.", False),
+    ("Model 4 score: 0.9999.", False),
+])
+def test_contextual_measurements(draft, valid):
+    txn = {**TXN, "amt": 912.45, "distance_km": 78.31, "card_mean_amt": 64.20, "txns_24h": 3}
+    report = check_narrative(draft, txn, *SCORES)
+    assert report.ok is valid, report.summary()
+
+
+def test_direction_reverses_when_purchase_is_smaller_than_mean():
+    txn = {**TXN, "amt": 25, "card_mean_amt": 100, "amt_z_card": -2}
+    for correct, incorrect in [
+        ("$75 below the average", "$75 above the average"),
+        ("75% below the mean", "75% above the mean"),
+        ("2 standard deviations below the mean", "2 standard deviations above the mean"),
+    ]:
+        assert check_narrative(correct, txn, *SCORES).ok
+        assert not check_narrative(incorrect, txn, *SCORES).ok
+
+
+@pytest.mark.parametrize("text", [
+    None, "", "I cannot help with this request.", "I'm unable to draft this report.",
+    "RGS has been reached. An STR must be filed.", "The RGS threshold has not been met.",
+    "This transaction meets the reasonable grounds to suspect threshold.",
+    "An STR should be filed.", "I recommend filing an STR.", "An STR has been submitted.",
+    "File an STR with FINTRAC.", "Filing is required.",
+])
+def test_invalid_output_does_not_pass_even_without_numbers(text):
+    assert not check(text).ok
+
+
+def test_complete_draft_requires_real_sections_without_decision_language():
+    body = ("**WHO**\nCardholder\n**WHAT**: Purchase\nWHEN: June 30, 2020\n"
+            "WHERE: Merchant\nWHY: Review the RGS threshold.\nHOW: Model alert")
+
+    def review(text):
+        return check_narrative(text, TXN, *SCORES, require_sections=True)
+
+    assert review(body).ok
+    for invalid in (
+        "WHO WHAT WHEN WHERE WHY HOW", body.replace("Purchase", ""),
+        body.replace("WHERE:", ""), body + "\n**RGS** is met.", body + "\nI cannot help.",
+    ):
+        assert not review(invalid).ok
+        assert review(invalid).draft_issues

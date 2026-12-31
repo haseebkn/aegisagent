@@ -25,15 +25,13 @@ settings AS (
 train_temporal AS (
     SELECT
         *,
-        SUM(is_fraud) OVER (
-            ORDER BY trans_date_trans_time, trans_num
-            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-        ) AS global_fraud_prior,
-        COUNT(*) OVER (
-            ORDER BY trans_date_trans_time, trans_num
-            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-        ) AS global_count_prior
+        SUM(is_fraud) OVER prior_times AS global_fraud_prior,
+        COUNT(*) OVER prior_times AS global_count_prior
     FROM train_only
+    WINDOW prior_times AS (
+        ORDER BY trans_date_trans_time
+        GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+    )
 ),
 
 {% for name, key_col in encodings %}

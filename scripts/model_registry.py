@@ -325,12 +325,15 @@ def development_evidence(db_path=None):
     from scripts.inference_engine import SCORED_FEATURES
 
     columns = ["trans_num", "trans_date_trans_time", "is_fraud", *SCORED_FEATURES]
-    with duckdb.connect(str(db_path or DB_PATH), read_only=True) as con:
-        frame = con.execute(
-            f"""SELECT {', '.join(columns)} FROM fct_fraud_features
-                WHERE evaluation_role = 'development_holdout'
-                ORDER BY trans_date_trans_time, trans_num"""
-        ).df()
+    try:
+        with duckdb.connect(str(db_path or DB_PATH), read_only=True) as con:
+            frame = con.execute(
+                f"""SELECT {', '.join(columns)} FROM fct_fraud_features
+                    WHERE evaluation_role = 'development_holdout'
+                    ORDER BY trans_date_trans_time, trans_num"""
+            ).df()
+    except (duckdb.Error, OSError) as exc:
+        raise RegistryError("Development holdout cannot be verified") from exc
     if frame.empty or frame["is_fraud"].nunique() != 2:
         raise RegistryError("Development holdout must contain both outcome classes")
     if frame["trans_num"].duplicated().any():
@@ -551,6 +554,7 @@ def promote_candidate(
     report_path: str | Path,
     artifacts_dir: str | Path = ARTIFACTS_DIR,
     registry_path: str | Path = MODEL_REGISTRY_PATH,
+    db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     require_permission(principal, Permission.PROMOTE_MODEL)
     if len(rationale.strip()) < 20:
@@ -582,6 +586,9 @@ def promote_candidate(
         raise RegistryError("Promotion report changed after its governed comparison")
     # The exact registered bytes may predate a change to the promotion policy.
     _validate_comparison(registry, report)
+    # A mart rebuild can also invalidate an otherwise unchanged report.
+    if report.get("evaluation_data_sha256") != development_evidence(db_path)[1]:
+        raise RegistryError("Development holdout changed after comparison. Compare again.")
 
     previous = registry["champion"]
     if previous:

@@ -3,17 +3,17 @@ import json
 import math
 import os
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 
 import boto3
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from scripts.case_management import CaseStore, ReviewerRole
+from scripts.case_management import CaseManagementError, CaseStore, ReviewerRole
 from scripts.config import COMPLIANCE_LOGS_DIR, EVIDENCE_DIR
 from scripts.evidence import EvidenceStore
-from scripts.grounding import check_narrative, correction_prompt
+from scripts.grounding import GroundingReport, check_narrative, correction_prompt
 from scripts.inference_engine import NoAlertsInSample, component_scores
-from scripts.pii import mask_pan
 from scripts.privacy import minimize_for_narrative, redact_sensitive_text, safe_error_message
 from scripts.security import SecurityPrincipal
 from scripts.security import AuthenticationRequired, local_development_principal
@@ -34,18 +34,56 @@ def _model_signals(p_m2, p_m3, p_m4, score):
     )
 
 
-def generate_sar_narrative(txn, p_m2, p_m3, p_m4, meta_score, client=None):
-    """
-    Generate a grounded 5W+H investigation narrative draft for human review.
+@dataclass(frozen=True)
+class GeneratedDraft:
+    text: str
+    report: GroundingReport
 
-    The legacy function name is retained for compatibility. Its output is neither an
-    RGS determination nor a completed or submitted FINTRAC STR.
-    """
-    if client is None or isinstance(client, str):
-        client = boto3.client('bedrock-runtime', region_name=BEDROCK_REGION)
-    # Strict minimization happens before string interpolation so prohibited fields
-    # cannot enter the external model request accidentally.
-    txn = minimize_for_narrative(txn)
+
+class DraftQuarantined(ValueError):
+    """The draft failed review and its quarantine evidence was attached."""
+
+
+def _authorize_alert(
+    txn, meta_score, *, case_store, case_id, model_version, expected_case_version,
+    principal, actor=None, actor_role=None,
+):
+    """Bind external requests and evidence writes to the same active alert."""
+    case, identity = case_store.authorize_evidence_attachment(
+        case_id, principal=principal, actor=actor, actor_role=actor_role,
+        expected_version=expected_case_version,
+    )
+    if case.trans_num != str(txn.get("trans_num", "")):
+        raise ValueError("Narrative transaction must match the case alert")
+    if model_version != case.model_version or not math.isclose(
+        meta_score, case.model_score, rel_tol=0, abs_tol=1e-12
+    ):
+        raise ValueError("Narrative model version and score must match the case alert")
+    return case, identity
+
+
+def _review_draft(text, facts, p_m2, p_m3, p_m4, meta_score):
+    # str(None) would turn a missing provider response into a non-empty draft.
+    text = redact_sensitive_text(
+        text if isinstance(text, str) else "", transaction_id=facts.get("trans_num"),
+    )
+    report = check_narrative(
+        text, facts, p_m2, p_m3, p_m4, meta_score, require_sections=True,
+    )
+    return GeneratedDraft(text, report)
+
+
+def generate_sar_narrative(
+    txn, p_m2, p_m3, p_m4, meta_score, client=None, *,
+    case_id, model_version, expected_case_version, case_store, principal=None,
+) -> GeneratedDraft | None:
+    """Return a reviewed 5W+H draft or quarantine candidate, or None on transport failure."""
+    source = dict(txn)
+    txn = minimize_for_narrative(source)
+
+    def number(field, places, prefix=""):
+        value = txn.get(field)
+        return "N/A" if value is None else f"{prefix}{value:.{places}f}"
 
     system_instruction = (
         "You are assisting a Canadian financial-crime investigator by drafting a 5W+H "
@@ -73,47 +111,46 @@ def generate_sar_narrative(txn, p_m2, p_m3, p_m4, meta_score, client=None):
         "spelling or formatting.\n"
         "6. Describe scores as model signals. Never interpret a score as the chance "
         "that this particular customer committed fraud.\n"
-        "Output exactly the sections WHO, WHAT, WHEN, WHERE, WHY, HOW, with no preamble "
-        "or postscript."
+        "Output exactly the sections WHO, WHAT, WHEN, WHERE, WHY, HOW, in this order, "
+        "each heading on its own line with text beneath it. No preamble or postscript."
     )
     
     prompt = f"""Transaction Data:
 - Transaction Number: {txn.get('trans_num', 'N/A')}
 - Date/Time: {str(txn.get('trans_date_trans_time', 'N/A'))}
-- Credit Card (masked): {mask_pan(txn.get('cc_num'))}
-- Customer reference: cardholder associated with {mask_pan(txn.get('cc_num'))}
+- Credit Card (masked): {txn['cc_num']}
+- Customer reference: cardholder associated with {txn['cc_num']}
 - Merchant: {txn.get('merchant', 'N/A')} (Category: {txn.get('category', 'N/A')})
-- Amount: ${txn.get('amt', 0.0):.2f}
+- Amount: {number('amt', 2, '$')}
 
 Engineered Signals:
-- Distance from home: {txn.get('distance_km', 0.0):.2f} km
+- Distance from home: {number('distance_km', 2)} km
 - Night Transaction: {'Yes' if txn.get('night', 0) == 1 else 'No'}
-- Card Mean Transaction: ${txn.get('card_mean_amt', 0.0):.2f}
-- Transaction Amount Z-score: {txn.get('amt_z_card', 0.0):.2f}
+- Card Mean Transaction: {number('card_mean_amt', 2, '$')}
+- Transaction Amount Z-score: {number('amt_z_card', 2)}
 - Card 24h Transaction Velocity: {txn.get('txns_24h', 0)}
 - Card 7d Transaction Velocity: {txn.get('txns_7d', 0)}
-- Transaction Category Risk: {txn.get('category_risk', 0.0):.6f}
+- Transaction Category Risk: {number('category_risk', 6)}
 
 Model signals:
 {_model_signals(p_m2, p_m3, p_m4, meta_score)}
 
 Generate the 5W+H investigation narrative draft now. Use only the figures above. The WHY section may identify observations relevant to an investigator's RGS assessment, but it must not claim that RGS has been reached or that an STR must be filed."""
     
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "text",
-                    "text": prompt
-                }
-            ]
-        }
-    ]
-    
+    def message(role, text):
+        safe = redact_sensitive_text(text, transaction_id=txn["trans_num"])
+        return {"role": role, "content": [{"type": "text", "text": safe}]}
+
+    messages = [message("user", prompt)]
     max_retries = 3
-    
+    draft = None
     for attempt in range(max_retries + 1):
+        # A case can change during a request. Recheck before every retry.
+        _authorize_alert(
+            source, meta_score, case_store=case_store, case_id=case_id,
+            model_version=model_version, expected_case_version=expected_case_version,
+            principal=principal,
+        )
         body = json.dumps({
             "anthropic_version": "bedrock-2023-05-31",
             "max_tokens": 4096,
@@ -122,56 +159,39 @@ Generate the 5W+H investigation narrative draft now. Use only the figures above.
             "temperature": 0.1
         })
         
-        print(f"Sending request to AWS Bedrock us-east-1 (Attempt {attempt + 1}/{max_retries + 1})...")
+        print(f"Sending request to AWS Bedrock {BEDROCK_REGION} (Attempt {attempt + 1}/{max_retries + 1})...")
         try:
+            if client is None:
+                client = boto3.client('bedrock-runtime', region_name=BEDROCK_REGION)
             response = client.invoke_model(
                 modelId=BEDROCK_MODEL_ID,
                 body=body
             )
-            response_body = json.loads(response.get('body').read())
-            narrative = redact_sensitive_text(
-                response_body['content'][0]['text'], transaction_id=txn.get("trans_num")
-            )
-            
-            # Factual grounding review, not a vocabulary filter. See scripts/grounding.py
-            # and docs/str-narrative-design.md.
-            report = check_narrative(narrative, txn, p_m2, p_m3, p_m4, meta_score)
-
-            if report.ok:
-                print(f"SUCCESS: narrative passed grounding review on attempt "
-                      f"{attempt + 1}. {report.summary()}")
-                return narrative
-
-            print(f"WARNING: attempt {attempt + 1} failed grounding review. {report.summary()}")
-            if attempt < max_retries:
-                messages.append({
-                    "role": "assistant",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": narrative
-                        }
-                    ]
-                })
-                messages.append({
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": correction_prompt(report)
-                        }
-                    ]
-                })
-            else:
-                print("Max retries reached; returning last narrative for quarantine.")
-                return narrative
+            response_body = json.loads(response["body"].read())
         except Exception as e:
             print(
                 f"ERROR calling AWS Bedrock API on attempt {attempt + 1}: "
                 f"{safe_error_message(e)}"
             )
-            if attempt == max_retries:
-                return None
+            continue
+
+        # Keep validation outside the provider exception handler. An internal
+        # validation error must not trigger another paid external request.
+        blocks = response_body.get("content") if isinstance(response_body, dict) else None
+        first = blocks[0] if isinstance(blocks, list) and blocks else None
+        text = first.get("text") if isinstance(first, dict) else None
+        draft = _review_draft(text, txn, p_m2, p_m3, p_m4, meta_score)
+        if draft.report.ok:
+            print(f"SUCCESS: grounding passed on attempt {attempt + 1}. {draft.report.summary()}")
+            return draft
+
+        print(f"WARNING: attempt {attempt + 1} failed grounding. {draft.report.summary()}")
+        if attempt < max_retries:
+            messages.append(message("assistant", draft.text.strip() or "[Empty response]"))
+            messages.append(message("user", correction_prompt(draft.report)))
+    # A transport failure on the last attempt must not discard an earlier rejection.
+    return draft
+
 
 def save_sar_report(
     txn,
@@ -195,29 +215,18 @@ def save_sar_report(
 ):
     """Preserve and link a grounded draft (or quarantine evidence) to an active case."""
     case_store = case_store or CaseStore()
-    case, identity = case_store.authorize_evidence_attachment(
-        case_id,
-        principal=principal,
-        actor=actor,
+    case, identity = _authorize_alert(
+        txn, meta_score, case_store=case_store, case_id=case_id, model_version=model_version,
+        expected_case_version=expected_case_version, principal=principal, actor=actor,
         actor_role=actor_role,
-        expected_version=expected_case_version,
     )
-    if case.trans_num != str(txn.get("trans_num", "")):
-        raise ValueError(
-            f"Case {case_id} belongs to transaction {case.trans_num}, not "
-            f"{txn.get('trans_num', 'unknown')}"
-        )
-    if model_version != case.model_version or not math.isclose(
-        meta_score, case.model_score, rel_tol=0, abs_tol=1e-12
-    ):
-        raise ValueError("Narrative model version and score must match the case alert")
-    narrative = redact_sensitive_text(narrative, transaction_id=case.trans_num)
     if evidence_store is None:
         evidence_root = EVIDENCE_DIR if output_dir is None else os.path.join(output_dir, "evidence")
         evidence_store = EvidenceStore(evidence_root)
     facts = minimize_for_narrative(txn)
-    report = check_narrative(narrative, facts, p_m2, p_m3, p_m4, meta_score)
-    trans_num = txn.get("trans_num", "unknown")
+    draft = _review_draft(narrative, facts, p_m2, p_m3, p_m4, meta_score)
+    narrative, report = draft.text, draft.report
+    trans_num = facts["trans_num"]
     generated_at = datetime.now().astimezone().isoformat(timespec="seconds")
 
     if not report.ok:
@@ -241,10 +250,10 @@ METADATA:
 Transaction Number:     {trans_num}
 Case Model Version:     {case.model_version}
 Case Alert Threshold:   {case.threshold:.4f}
-Credit Card (masked):   {mask_pan(txn.get('cc_num'))}
+Credit Card (masked):   {facts['cc_num']}
 Transaction Amount:     ${txn.get('amt', 0.0):.2f}
 Merchant Name:          {facts['merchant'] if facts['merchant'] is not None else 'N/A'}
-Merchant Category:      {txn.get('category', 'N/A')}
+Merchant Category:      {facts['category'] or 'N/A'}
 Distance from Home:     {txn.get('distance_km', 0.0):.2f} km
 
 GROUNDING REVIEW:       {report.summary()}
@@ -288,7 +297,7 @@ NARRATIVE:
         f"sha256={receipt.sha256}"
     )
     if not report.ok:
-        raise ValueError(
+        raise DraftQuarantined(
             f"Grounding review failed: {report.summary()} Narrative preserved as "
             f"evidence {receipt.evidence_id} at {receipt.local_path}."
         )
@@ -346,36 +355,24 @@ def main():
         print(f"No narrative draft generated: {e}")
         raise SystemExit(1)
     print(f"{n_alerts} alert(s) in {n_scored:,} scored transactions.")
-    print(f"Riskiest alert: {txn['trans_num']}  score={meta_score:.4f}  "
+    print(f"Riskiest alert score={meta_score:.4f}  "
           f"ground-truth is_fraud={int(txn.get('is_fraud', -1))}")
 
-    narrative = generate_sar_narrative(txn, p_m2, p_m3, p_m4, meta_score)
-    if not narrative:
-        print("Failed to generate narrative. Verify AWS credentials and Bedrock access.")
-        return
-
-    print(
-        "Narrative generated in memory; content is not written to stdout. "
-        "Proceeding to grounding review and protected evidence storage."
+    context = dict(
+        case_id=args.case_id, model_version=model_version,
+        principal=principal, expected_case_version=args.expected_case_version,
+        case_store=CaseStore(principal=principal),
     )
-
     try:
+        draft = generate_sar_narrative(txn, p_m2, p_m3, p_m4, meta_score, **context)
+        if draft is None:
+            raise SystemExit("Failed to generate a draft. Verify AWS credentials and Bedrock access.")
+        # Recheck both case and content, including failed responses destined for quarantine.
         save_sar_report(
-            txn,
-            p_m2,
-            p_m3,
-            p_m4,
-            meta_score,
-            narrative,
-            args.output_dir,
-            case_id=args.case_id,
-            model_version=model_version,
-            principal=principal,
-            expected_case_version=args.expected_case_version,
-            case_store=CaseStore(principal=principal),
+            txn, p_m2, p_m3, p_m4, meta_score, draft.text, args.output_dir, **context,
         )
-    except ValueError as e:
-        print(f"DRAFT_VALIDATION_ERROR: {e}")
+    except (CaseManagementError, ValueError) as exc:
+        raise SystemExit(f"DRAFT_VALIDATION_ERROR: {safe_error_message(exc)}") from exc
 
 
 if __name__ == "__main__":

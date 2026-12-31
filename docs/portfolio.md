@@ -1,16 +1,11 @@
-# AegisAgent portfolio brief
+# AegisAgent project guide
 
 ## The project in one minute
 
-I extended my Memorial University Master of Data Science capstone into an auditable
-fraud-investigation prototype. It combines temporal SQL features, a stacked classifier,
-an investigator case workflow, evidence integrity checks, and explicit model promotion.
-I evaluated models using precision-recall measures, time windows, calibration, and
-analyst-capacity trade-offs, and documented results that challenged the original design.
-
-This is synthetic-data engineering evidence. It does not establish prevented fraud,
-financial savings, real-time payment authorization, or regulatory compliance. There is
-no affiliation with or endorsement by Nasdaq Verafin.
+AegisAgent follows a card transaction from model scoring through human review.
+It grew out of a Master of Data Science capstone at Memorial University of
+Newfoundland. The prototype uses synthetic data to explore how model thresholds
+affect investigator workload and how reviewers can verify the history of a case.
 
 ## Engineering evidence
 
@@ -22,14 +17,6 @@ no affiliation with or endorsement by Nasdaq Verafin.
 | Can modified evidence or model state be detected? | File manifests, event replay, projection checks, governed comparisons and rollback | Registry/evidence tests |
 | Do people and services have different authority? | Tenant scope, write-only alert ingestion, separate RGS and governance permissions | Security tests |
 | Can another engineer reproduce the workflow? | Isolated fixture demo, pinned direct dependencies, Docker, dbt, CI | `python -m scripts.demo` |
-
-These are discussion points for data engineering, applied ML, backend, and
-financial-crime platform roles. Verafin describes card-fraud analytics and centralized
-investigation records as product capabilities; this portfolio explores related
-engineering problems at a much smaller scale. Primary sources reviewed in September
-2026: [card fraud](https://verafin.com/solution/card-fraud/),
-[case management](https://verafin.com/solution/case-management/), and
-[careers](https://verafin.com/careers/). Tailor each application to its actual posting.
 
 ## Reviewer walkthrough
 
@@ -53,43 +40,20 @@ starts the case API at `http://127.0.0.1:8002/docs`. The picker displays actual 
 alerts from the complete development window, ranked by score, without revealing
 ground-truth labels. A first full-data load may take longer than the fixture demo.
 
-1. Show the synthetic-data and development-identity notices.
-2. Select a threshold-breaching transaction and inspect the component scores.
-3. Create a case and start review with a rationale. Explain why a fraud score cannot
-   decide reasonable grounds to suspect money laundering.
-4. Show event history and integrity verification. The verifier separately exercises
-   evidence preservation without generated text or a cloud provider.
-5. Explain RGS-review authority separately from model-governance authority.
-6. Show a regression for an unauthorized action or changed artifact and the CI result
-   for the revision being presented.
+1. Check the synthetic-data and development-identity notices.
+2. Select an alert and compare its component scores with the ensemble score and cutoff.
+3. Choose **Create Investigation Case**. Enter an assignment rationale and select
+   **Assign to Me & Start Review**.
+4. Open the event history and check the actor and time of each transition.
+5. Select **Verify Case & Evidence Integrity** to check the event chain and any
+   linked evidence. The automated demo also tests evidence preservation separately.
+
+The [case workflow](human-review-workflow.md) describes who can make a
+reasonable-grounds-to-suspect decision. The [model governance guide](model-governance.md)
+covers the separate permissions for promoting or rolling back a model.
 
 Bedrock narration is optional and requires separately configured credentials. Its
 output is unapproved text, not an STR or a substitute for evidence.
-
-## Interview points
-
-- The ensemble loses to its strongest base learner on historical PR AUC. Explain the
-  trade-off without presenting aggregate ECE as reliable alert probabilities.
-- Frozen validation encodings tightened the protocol. Historical results are preserved
-  with their provenance, not relabeled as measurements from the revised code.
-- A hash chain detects ordinary tampering; a privileged disk owner can rewrite it.
-  Distributed operation requires additional controls and independent audit storage.
-- RGS dispositions are analyst outcomes, not fraud labels. Explain selection bias
-  before proposing a feedback-driven training loop.
-- Tenant isolation and fail-closed mode do not replace Clerk verification, managed
-  persistence, recovery tests, or institutional approval.
-
-## Application wording
-
-Suggested CV bullet without unmeasured business impact:
-
-> Extended an MDSc fraud-detection capstone into a Python/dbt investigation prototype
-> with temporal feature contracts, model comparison and promotion controls, a
-> role-scoped FastAPI case workflow, tamper-detecting evidence history, and CI-backed
-> synthetic-data verification.
-
-Link this repository and discuss two engineering decisions relevant to the role. Do
-not claim production deployment, prevented losses, broad AML detection, or certification.
 
 ## Research provenance and remaining work
 

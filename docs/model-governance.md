@@ -177,8 +177,14 @@ The separate Python function `record_comparison(path, ...)` accepts external rep
 only after independently scoring the registered models and matching the complete
 report. It also rejects a file changed during evaluation.
 
-Promotion rechecks both models and requires the exact registered report. Each file
-is replaced atomically. If a crash leaves a new report without its registry event,
+Promotion rechecks both models and requires the exact registered report. It also
+recomputes the development holdout fingerprint from transaction IDs, timestamps,
+scored inputs and outcomes. A changed or unavailable holdout blocks promotion
+before either the serving pointer or registry changes. Restore access to the
+mart and run `compare` again if its contents changed. This check reads only the
+development role and does not repeat scoring or the bootstrap.
+
+Each file is replaced atomically. If a crash leaves a new report without its registry event,
 promotion rejects the mismatched digest and the reviewer can rerun `compare`.
 A crash between serving pointer and registry writes leaves serving disabled until
 the two are recovered consistently.
@@ -186,9 +192,12 @@ the two are recovered consistently.
 ## Analyst feedback semantics
 
 `operational_feedback.py` aggregates case volume, terminal RGS outcomes, reached rate,
-and median review duration by model version within the caller's organization. Cohorts
-smaller than five are suppressed by default, and transaction/case identifiers are not
-exported.
+and median review duration by model version within the caller's organization.
+By default only case volume is shown until five cases have a terminal disposition.
+Review duration has its own five-case minimum. Only completed cases with a valid
+start time and matching decision at or after that time contribute. Otherwise
+`median_review_hours` is null and `review_hours_suppressed` is true when the
+outcome summary is visible. No transaction or case identifiers are exported.
 
 The report declares `training_label_eligible: false`. Human RGS disposition is not the
 synthetic card-fraud target. Cases are selected by the model threshold, analysts use

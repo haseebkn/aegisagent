@@ -25,9 +25,7 @@ echo "======================================================================"
 # either fails on COPY or, worse, ships whatever stale version happens to be on
 # disk. Verify the artifacts exist and match the version pointer before building.
 echo "--- Step 0: Preflight ---"
-for tool in python docker; do
-  command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: '$tool' not on PATH."; exit 1; }
-done
+command -v python >/dev/null 2>&1 || { echo "ERROR: 'python' not on PATH."; exit 1; }
 if [ "$ARTIFACTS_DIR" != "$REPO_ROOT/models_artifacts" ]; then
   echo "ERROR: Docker builds use models_artifacts/ in this checkout."
   echo "       An external MODELS_ARTIFACTS_DIR would validate different artifacts."
@@ -52,19 +50,25 @@ if [ ! -d "$ARTIFACTS_DIR/$MODEL_VERSION" ]; then
   echo "       Restore the governed artifacts; do not manually repoint serving."
   exit 1
 fi
-for f in model_2_geo_rf.joblib model_3_cat_xgb.joblib model_4_vel_rf.joblib \
-         model_4_scaler.joblib meta_model.joblib meta_threshold.txt; do
-  [ -f "$ARTIFACTS_DIR/$MODEL_VERSION/$f" ] || {
-    echo "ERROR: $MODEL_VERSION is incomplete, missing $f. Retrain before deploying."
-    exit 1; }
-done
-PYTHONPATH="$REPO_ROOT" MODELS_ARTIFACTS_DIR="$ARTIFACTS_DIR" python -c \
-  "from scripts.inference_engine import load_models; load_models()"
+# Use the same detector/ensemble contract and bundled registry as the image.
+(
+  cd "$REPO_ROOT"
+  unset AEGIS_MODEL_REGISTRY_PATH MODELS_ARTIFACTS_DIR
+  python - <<'PY'
+from scripts.config import MODEL_REGISTRY_PATH, resolve_model_dir
+from scripts.inference_engine import load_models
+from scripts.model_registry import artifact_manifest
+
+if not MODEL_REGISTRY_PATH.exists():
+    artifact_manifest(resolve_model_dir())
+load_models()
+PY
+)
 if [ "$MODE" = "--check" ]; then
   echo "Local artifact preflight passed. No cloud resources changed."
   exit 0
 fi
-for tool in terraform aws git; do
+for tool in docker terraform aws git; do
   command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: '$tool' not on PATH."; exit 1; }
 done
 if [ ! -f "$REPO_ROOT/terraform/backend.hcl" ]; then
