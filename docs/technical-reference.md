@@ -97,8 +97,9 @@ fraudTest.csv  ─┘                                                        │
 
 **Feature layer (dbt → DuckDB).** Staging views read the raw CSVs; intermediate
 models derive Haversine distance from home, cyclical hour encodings, **prequential
-smoothed** category / state / merchant target encodings, prior-only 90-day card
-statistics, and strictly preceding 24h/7d transaction velocity. The mart
+smoothed** category / state / merchant target encodings from strictly earlier
+timestamps, prior-only 90-day card statistics, and strictly preceding 24h/7d
+transaction velocity. The mart
 `fct_fraud_features` is the single
 contract the models consume. Intermediates are views by measurement, not by default —
 materializing them is 33% slower ([docs/materialization.md](materialization.md)).
@@ -136,21 +137,20 @@ See [docs/service-architecture.md](service-architecture.md).
 model. New artifacts are hash-registered as challengers, compared with the champion on
 the same chronological development holdout using a paired day-block bootstrap, and
 checked for ranking, recall, calibration, and alert-capacity non-inferiority. Promotion
-requires a `model_governance_reviewer`, a rationale, an unchanged champion and
-candidate manifest, and a policy-and-metric-validated passing report; rollback is
-equally explicit and audited. Authorization is enforced in the registry domain as well
-as the CLI. See
+requires a `model_governance_reviewer`, a rationale, unchanged champion and
+candidate manifests, and a passing report that still matches the development
+data and current policy. The registry also records rollbacks. Both the registry
+and CLI enforce authorization. See
 [docs/model-governance.md](model-governance.md).
 
 **Narrative layer.** Narrative drafting is available only while a case is under human
 review. The threshold creates an investigation alert, not an RGS determination or
 filing obligation. Eligible alerts can be sent to AWS
-Bedrock (Claude Haiku 4.5) with a 5W+H drafting prompt. A retry loop enforces
-**factual grounding**—every quantity in the
-narrative must trace to the payload, and claims about data the pipeline never
-supplied (prior transactions, travel times, device telemetry, linked accounts) are
-rejected. Narratives that still fail are quarantined for review rather than
-discarded. Phase 3 atomically preserves both drafts and quarantines as content-addressed,
+Bedrock (Claude Haiku 4.5) with a 5W+H drafting prompt. Each attempt first checks
+the reviewer's access and the case version, transaction and model result. The
+checker tests draft structure, figures, selected comparisons and common unsupported
+claims, including filing directives. It requests corrections and marks drafts
+that still fail for quarantine. Saving preserves both drafts and quarantines as content-addressed,
 SHA-256 evidence linked to the active case. Optional S3 archival is considered verified
 only when the response includes the requested checksum and an object VersionId; failed
 attempts remain visible and make integrity verification fail. See
@@ -167,8 +167,15 @@ in both directions, is in [docs/str-narrative-design.md](str-narrative-design.md
 
 ## Setup
 
-**Prerequisites:** Python 3.11+, Docker (optional), AWS credentials with Bedrock
-access (only for optional narrative drafting).
+**Prerequisites**
+
+Use Python 3.11, the version tested in CI and used for the container. Docker is
+optional. Only the optional drafting path needs AWS credentials with Bedrock access.
+
+Keep training and serving on the same pinned scikit-learn version. When changing
+Python or scikit-learn, check wheel availability for all pinned dependencies,
+rebuild the environment and train fresh artifacts before comparing candidates.
+Update the container and CI together.
 
 ```bash
 git clone https://github.com/haseebkn/aegisagent.git
@@ -430,7 +437,9 @@ Read this before drawing conclusions from the metrics above.
   explicitly blocked from training-label use because RGS is not fraud, reviewed alerts
   are selected by the model, and disposition context is incomplete in the feature mart.
 - **Nothing is actually deployed.** CI builds and verifies the image on every push,
-  `bash deploy.sh --check` performs a local preflight, and the ECS service is defined
+  `bash deploy.sh --check` loads the serving ensemble or calibrated single detector
+  from this checkout's `models_artifacts/` using the bundled registry when present.
+  The check requires Python and the project dependencies. The ECS service is defined
   with `desired_count = 0` — the local API exists, but the infrastructure is not
   serving traffic.
 

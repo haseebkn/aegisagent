@@ -138,3 +138,33 @@ def test_drift_locked_tail_requires_explicit_unlock(monkeypatch):
     with pytest.raises(SystemExit) as caught:
         drift.main()
     assert caught.value.code == 2
+
+
+def test_drift_cli_rebuilds_interaction_with_frozen_risk(tmp_path, monkeypatch):
+    import json
+
+    import duckdb
+
+    from scripts import drift
+
+    db = tmp_path / "drift.duckdb"
+    report = tmp_path / "drift.json"
+    with duckdb.connect(str(db)) as con:
+        # Same amounts and frozen risks. Only the prequential risk differs.
+        con.execute("""
+            CREATE TABLE fct_fraud_features AS
+            SELECT *, amt * category_risk AS amt_x_catRisk FROM (VALUES
+                ('model_development',   100, 0.005, 0.020),
+                ('development_holdout', 100, 0.020, 0.020)
+            ) t(evaluation_role, amt, category_risk, category_risk_serving)
+        """)
+    monkeypatch.setattr(drift, "DB_PATH", db)
+    monkeypatch.setattr(drift, "MONITORED", ["category_risk", "amt_x_catRisk"])
+    monkeypatch.setattr("sys.argv", ["drift", "--output", str(report), "--fail-on-significant"])
+    drift.main()
+
+    results = {row["feature"]: row for row in json.loads(report.read_text())["results"]}
+    assert results["category_risk"]["ref_mean"] == 0.02
+    interaction = results["amt_x_catRisk"]
+    assert interaction["ref_mean"] == interaction["cur_mean"] == 2.0
+    assert interaction["psi"] == 0.0

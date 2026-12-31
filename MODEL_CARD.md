@@ -49,16 +49,17 @@ over the entire file. A new external time-forward dataset remains necessary.
 
 ## Feature availability
 
-- Target encodings use only earlier training labels, with smoothing toward an
-  earlier-only global prior.
+- Target encodings and their global smoothing prior now use only training labels
+  from strictly earlier timestamps. Transactions at the same time cannot share labels.
 - Card count, mean, and standard deviation use the strictly preceding 90 days.
 - Transaction velocity uses strictly preceding 24-hour and 7-day windows.
 - Amount z-score is neutral until five prior transactions exist.
 - Scoring target encodings are frozen from the training period and never consume
   scoring labels.
 
-All 15 full-data dbt tests pass, including independent reconstruction of temporal
-encodings and card history.
+The historical full-data run passed the 15 dbt checks in place at the time.
+Its results below predate the [same-timestamp correction](docs/target-encoding.md).
+Rebuilding the mart and retraining are required to measure the corrected recipe.
 
 ## Evaluation results
 

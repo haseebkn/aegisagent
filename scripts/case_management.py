@@ -77,6 +77,22 @@ class ValidationError(CaseManagementError):
     pass
 
 
+class InvalidCaseData(CaseManagementError):
+    """Stored data cannot be interpreted as a case event or evidence receipt."""
+
+
+def _stored_object(raw: str, label: str) -> dict[str, Any]:
+    try:
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError
+        # Reject non-finite numbers and strings that cannot be hashed as UTF-8.
+        json.dumps(value, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        raise InvalidCaseData(f"{label} is not a valid JSON object") from None
+    return value
+
+
 @dataclass(frozen=True)
 class CaseRecord:
     case_id: str
@@ -433,14 +449,28 @@ class CaseStore:
     @staticmethod
     def _event(row: sqlite3.Row) -> CaseEvent:
         values = dict(row)
-        values["metadata"] = json.loads(values.pop("metadata_json"))
+        label = f"Event {row['sequence']} metadata"
+        metadata = _stored_object(values.pop("metadata_json"), label)
+        if "identity" in metadata and not isinstance(metadata["identity"], dict):
+            raise InvalidCaseData(f"{label} has an invalid identity")
+        if row["event_type"] == "evidence_attached" and not isinstance(
+            metadata.get("evidence_id"), str
+        ):
+            raise InvalidCaseData(f"{label} has an invalid evidence ID")
+        values["metadata"] = metadata
         return CaseEvent(**values)
 
     @staticmethod
     def _evidence(row: sqlite3.Row) -> EvidenceRecord:
         values = dict(row)
         archive_json = values.pop("archive_receipt_json")
-        values["archive_receipt"] = json.loads(archive_json) if archive_json else None
+        archive = None
+        if archive_json is not None:
+            label = f"Evidence {row['evidence_id']} archive receipt"
+            archive = _stored_object(archive_json, label)
+            if not isinstance(archive.get("verified"), bool):
+                raise InvalidCaseData(f"{label} has an invalid verification status")
+        values["archive_receipt"] = archive
         return EvidenceRecord(**values)
 
     def create_alert_case(
@@ -543,16 +573,21 @@ class CaseStore:
     def get_case(
         self, case_id: str, *, principal: SecurityPrincipal | None = None
     ) -> CaseRecord:
+        with self._connect() as con:
+            return self._read_case(con, case_id, principal)
+
+    def _read_case(
+        self, con: sqlite3.Connection, case_id: str, principal: SecurityPrincipal | None
+    ) -> CaseRecord:
         identity, _ = self._identity(Permission.READ_CASE, principal=principal)
         organizations = [identity.organization_id]
         if identity.provider == "local-development":
             organizations.append(LEGACY_UNSCOPED_ORGANIZATION)
         placeholders = ",".join("?" for _ in organizations)
-        with self._connect() as con:
-            row = con.execute(
-                f"SELECT * FROM cases WHERE case_id = ? AND organization_id IN ({placeholders})",
-                (case_id, *organizations),
-            ).fetchone()
+        row = con.execute(
+            f"SELECT * FROM cases WHERE case_id = ? AND organization_id IN ({placeholders})",
+            (case_id, *organizations),
+        ).fetchone()
         if row is None:
             raise CaseNotFound(f"Unknown case: {case_id}")
         return self._case(row)
@@ -610,23 +645,40 @@ class CaseStore:
     def history(
         self, case_id: str, *, principal: SecurityPrincipal | None = None
     ) -> list[CaseEvent]:
-        self.get_case(case_id, principal=principal)
         with self._connect() as con:
-            rows = con.execute(
-                "SELECT * FROM case_events WHERE case_id = ? ORDER BY sequence", (case_id,)
-            ).fetchall()
+            con.execute("BEGIN")
+            self._read_case(con, case_id, principal)
+            return self._read_history(con, case_id)
+
+    def _read_history(self, con: sqlite3.Connection, case_id: str) -> list[CaseEvent]:
+        rows = con.execute(
+            "SELECT * FROM case_events WHERE case_id = ? ORDER BY sequence", (case_id,)
+        ).fetchall()
         return [self._event(row) for row in rows]
 
     def list_evidence(
         self, case_id: str, *, principal: SecurityPrincipal | None = None
     ) -> list[EvidenceRecord]:
-        self.get_case(case_id, principal=principal)
         with self._connect() as con:
-            rows = con.execute(
-                "SELECT * FROM case_evidence WHERE case_id = ? ORDER BY created_at, evidence_id",
-                (case_id,),
-            ).fetchall()
+            con.execute("BEGIN")
+            self._read_case(con, case_id, principal)
+            return self._read_evidence(con, case_id)
+
+    def _read_evidence(self, con: sqlite3.Connection, case_id: str) -> list[EvidenceRecord]:
+        rows = con.execute(
+            "SELECT * FROM case_evidence WHERE case_id = ? ORDER BY created_at, evidence_id",
+            (case_id,),
+        ).fetchall()
         return [self._evidence(row) for row in rows]
+
+    def review_snapshot(
+        self, case_id: str, *, principal: SecurityPrincipal | None = None
+    ) -> tuple[CaseRecord, list[CaseEvent], list[EvidenceRecord]]:
+        """Return the version, events and evidence displayed together to a reviewer."""
+        with self._connect() as con:
+            con.execute("BEGIN")
+            case = self._read_case(con, case_id, principal)
+            return case, self._read_history(con, case_id), self._read_evidence(con, case_id)
 
     def authorize_evidence_attachment(
         self,
@@ -788,14 +840,30 @@ class CaseStore:
     def verify_integrity(
         self, case_id: str, *, principal: SecurityPrincipal | None = None
     ) -> dict[str, Any]:
-        case = self.get_case(case_id, principal=principal)
-        identity, _ = self._identity(
-            Permission.VERIFY_INTEGRITY,
-            principal=principal,
-            resource_organization_id=case.organization_id,
-        )
-        history = self.history(case_id, principal=identity)
-        evidence = self.list_evidence(case_id, principal=identity)
+        # SQLite does not implicitly open a transaction for SELECT. Pin all
+        # three reads to one snapshot, then release it before checking files.
+        with self._connect() as con:
+            con.execute("BEGIN")
+            case = self._read_case(con, case_id, principal)
+            self._identity(
+                Permission.VERIFY_INTEGRITY,
+                principal=principal,
+                resource_organization_id=case.organization_id,
+            )
+            try:
+                history = self._read_history(con, case_id)
+                evidence = self._read_evidence(con, case_id)
+            except InvalidCaseData as exc:
+                return {
+                    "ok": False,
+                    "case_id": case_id,
+                    "case_version": case.version,
+                    "events_verified": 0,
+                    "evidence_verified": 0,
+                    "chain_head": "",
+                    "issues": [str(exc)],
+                    "verified_at": _now(),
+                }
         issues: list[str] = []
         previous = ""
         if not history:

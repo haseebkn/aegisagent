@@ -18,7 +18,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from scripts.config import ARTIFACTS_DIR, DB_PATH, PROJECT_ROOT, resolve_model_dir
-from scripts.case_management import CaseStore, ReviewerRole
+from scripts.case_management import CaseManagementError, CaseStore
 from scripts.evidence import EvidenceStore
 from scripts.inference_engine import (NoAlertsInSample, component_scores, development_sample,
                                       load_models, run_inference, select_highest_risk_alert)
@@ -136,72 +136,47 @@ def verify_sar_agent():
     meta_score = float(meta_probs[idx])
     components = component_scores(idx, p_m2, p_m3, p_m4)
     print(f"{int(triggered.sum())} alert(s) in a sample of {len(df):,}. "
-          f"Selected {txn['trans_num']} with live score {meta_score:.4f} "
-          f"ground-truth is_fraud={int(txn.get('is_fraud', -1))}")
-
-    narrative = generate_sar_narrative(txn, *components, meta_score)
-    if not narrative:
-        print("ERROR: Failed to generate an investigation narrative draft.")
-        return False
-
-    print("\nGenerated Investigation Narrative Draft Preview (not filed):")
-    print("-" * 50)
-    print("Narrative generated; content suppressed from verification logs.")
-    print("-" * 50)
-
-    missing = [s for s in ("WHO", "WHAT", "WHEN", "WHERE", "WHY", "HOW") if s not in narrative]
-    if missing:
-        print(f"ERROR: Missing required 5W+H sections in narrative: {missing}")
-        return False
-    print("Narrative contains all required 5W+H section headers.")
-
-    lowered = narrative.lower()
-    if not ("fintrac" in lowered or "pcmltfa" in lowered):
-        print("ERROR: Narrative does not cite FINTRAC guidelines or PCMLTFA.")
-        return False
-    print("Narrative successfully references FINTRAC / Canadian regulatory standards.")
-
-    if not ("reasonable grounds to suspect" in lowered or "rgs" in lowered):
-        print("ERROR: Narrative does not reference the 'Reasonable Grounds to Suspect' threshold.")
-        return False
-    print("Narrative WHY section successfully frames findings around the RGS threshold.")
-
-    if re.search(r"\b\d{12,19}\b", narrative):
-        print("ERROR: Narrative appears to contain an unmasked card number.")
-        return False
-    print("No unmasked PAN detected in narrative.")
+          f"Selected a transaction with live score {meta_score:.4f}.")
 
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
-            case_store = CaseStore(os.path.join(temp_dir, "cases.sqlite3"))
+            identity = local_development_principal(
+                subject="pipeline-verifier", roles=[INVESTIGATOR, ALERT_INGESTOR],
+            )
+            case_store = CaseStore(os.path.join(temp_dir, "cases.sqlite3"), principal=identity)
             case = case_store.create_alert_case(
-                trans_num=txn["trans_num"],
-                model_score=meta_score,
-                threshold=df.attrs["alert_threshold"],
-                model_version=df.attrs["model_version"],
-                actor="pipeline-verifier",
+                trans_num=str(txn["trans_num"]), model_score=meta_score,
+                threshold=df.attrs["alert_threshold"], model_version=df.attrs["model_version"],
             )
             case = case_store.start_review(
                 case.case_id,
-                actor="pipeline-verifier",
-                actor_role=ReviewerRole.INVESTIGATOR,
                 rationale="Temporary human-review case for end-to-end pipeline verification.",
                 expected_version=case.version,
             )
+            context = dict(
+                case_store=case_store, case_id=case.case_id, principal=identity,
+                model_version=case.model_version, expected_case_version=case.version,
+            )
+            draft = generate_sar_narrative(txn, *components, meta_score, **context)
+            if draft is None:
+                print("ERROR: Failed to generate an investigation narrative draft.")
+                return False
             file_path = save_sar_report(
-                txn,
-                *components,
-                meta_score,
-                narrative,
-                model_version=case.model_version,
-                case_id=case.case_id,
-                actor="pipeline-verifier",
-                actor_role=ReviewerRole.INVESTIGATOR,
-                expected_case_version=case.version,
-                case_store=case_store,
+                txn, *components, meta_score, draft.text, **context,
                 evidence_store=EvidenceStore(os.path.join(temp_dir, "evidence")),
                 archive_bucket="",
             )
+            # Saving already validates the six sections and factual grounding.
+            lowered = draft.text.lower()
+            if not ("fintrac" in lowered or "pcmltfa" in lowered):
+                print("ERROR: Narrative does not cite FINTRAC guidelines or PCMLTFA.")
+                return False
+            if not ("reasonable grounds to suspect" in lowered or "rgs" in lowered):
+                print("ERROR: Narrative does not reference the RGS threshold.")
+                return False
+            if re.search(r"\b\d{12,19}\b", draft.text):
+                print("ERROR: Narrative appears to contain an unmasked card number.")
+                return False
             integrity = case_store.verify_integrity(case.case_id)
             if not integrity["ok"]:
                 print(f"ERROR: Evidence integrity verification failed: {integrity['issues']}")
@@ -212,7 +187,7 @@ def verify_sar_agent():
                     f"{integrity['evidence_verified']} artifact, chain {integrity['chain_head']}"
                 )
                 return True
-    except ValueError as e:
+    except (CaseManagementError, ValueError) as e:
         print(f"DRAFT_VALIDATION_ERROR: {e}")
         return False
     return False

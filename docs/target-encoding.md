@@ -8,18 +8,22 @@ causal: an early transaction still used labels from later dates in the other fou
 folds. This made internal training and calibration evidence inconsistent with the
 chronological model split.
 
-Phase 1 replaces random folds with a **prequential encoding**. For each training row,
-category, state, and merchant histories end at the immediately preceding event:
+The model uses **prequential encoding**. For each training row, the category,
+state, merchant and global histories include only events with an earlier timestamp.
 
 ```text
 risk = (prior_level_fraud + m × prior_global_rate)
        / (prior_level_count + m)
 ```
 
-Both the level statistics and the global prior use earlier labels only. `trans_num`
-is a deterministic tie-breaker. Before any label history exists, the configurable
-cold-start prior is 0.005. Scoring rows use maps frozen from the complete training
-period; scoring labels never update them.
+All transactions at the same timestamp use the same history cutoff. Ordering
+transaction IDs would let one transaction's label influence another at the same
+instant. Before any label history exists, the configurable cold-start prior is
+0.005. Scoring rows use maps frozen from the complete training period. Scoring
+labels never update them.
+
+This simulation assumes each label is available immediately after its event time.
+A deployment with delayed fraud confirmations would need label availability times.
 
 Implementation: [macros/temporal_target_encoding.sql](../macros/temporal_target_encoding.sql).
 
@@ -47,26 +51,30 @@ timestamp, so their minimum is zero rather than one.
 
 Training rows receive their historical prequential encoding while scoring rows
 receive a frozen full-training map. Directly comparing those columns would measure
-construction differences. The mart therefore retains monitoring-only
-`*_risk_serving` columns: the value a training row would receive from the frozen map.
-All model feature lists explicitly exclude these columns.
+construction differences. The mart retains monitoring-only `*_risk_serving`
+columns with the values each row would receive from the frozen map. The drift
+query also calculates `amt_x_catRisk` as `amt * category_risk_serving` in both
+windows. Training still uses `amt * category_risk` and excludes the monitoring
+columns.
 
-On the Phase 1 mart, the drift gate reports zero significant, one moderate, and 18
-stable features. The machine-readable result is in
-[reports/drift.json](../reports/drift.json).
+The historical [drift report](../reports/drift.json) recorded zero significant,
+one moderate and 18 stable features. It predates the interaction correction and
+the exclusion of same-timestamp labels.
 
 ## Verification
 
-The implementation is protected at three levels:
-
 - `assert_target_encodings_are_temporal.sql` independently reconstructs all three
   training encodings from earlier labels and compares every value.
+- `assert_model_inputs_are_finite.sql` checks the stored interaction against the
+  model's category risk and verifies scoring risks match the frozen references.
 - `assert_card_history_is_prior_only.sql` independently reconstructs the 90-day
   prior count and verifies first-event velocity is zero.
-- `test_temporal_feature_contract.py` rejects random-fold hashes, current-row velocity,
-  or removal of the explicit temporal window contracts.
+- `test_temporal_feature_contract.py` changes a label in a group of simultaneous
+  transactions and verifies that only a later transaction's encodings change.
+  `test_drift.py` runs the drift command against a temporary mart where the
+  historical and frozen category risks differ.
 
-The full mart passes all 15 dbt tests over 1,852,394 rows.
+The historical full mart passed all 15 dbt tests over 1,852,394 rows.
 
 ## Evaluation consequence
 

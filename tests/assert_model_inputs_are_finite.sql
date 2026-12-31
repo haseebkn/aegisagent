@@ -22,6 +22,14 @@ WHERE trans_num IS NULL OR cc_num IS NULL OR trans_date_trans_time IS NULL
    OR hour NOT BETWEEN 0 AND 23 OR day_of_week NOT BETWEEN 0 AND 6
    OR category_risk NOT BETWEEN 0 AND 1 OR state_risk NOT BETWEEN 0 AND 1
    OR merchant_risk NOT BETWEEN 0 AND 1
+   -- Drift reconstructs the interaction from frozen risks. Check the actual
+   -- model inputs too, so a broken stored interaction cannot hide behind it.
+   OR amt_x_catRisk IS DISTINCT FROM (amt * category_risk)
+   OR (dataset_split = 'test' AND (
+       category_risk IS DISTINCT FROM category_risk_serving
+       OR state_risk IS DISTINCT FROM state_risk_serving
+       OR merchant_risk IS DISTINCT FROM merchant_risk_serving
+   ))
    {% for feature in features %}
    OR {{ feature }} IS NULL OR NOT isfinite({{ feature }})
    {% endfor %}

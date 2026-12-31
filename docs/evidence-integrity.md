@@ -45,8 +45,15 @@ The verifier checks:
 - a matching evidence event for every evidence record; and
 - that any recorded remote archive receipt is verified.
 
-The command exits with status 2 when any check fails. The dashboard exposes the same
-verification and inventory.
+Verification reads the case, event history and evidence inventory in one SQLite
+transaction. An attachment committed during verification appears on the next
+check. File checks run after the read transaction closes, so the snapshot covers
+the database only.
+
+Malformed event metadata or archive receipts produce a failed integrity report
+that identifies the affected record. The verifier stops before checking hashes
+and files and reports zero verified items. The command exits with status 2 when
+any check fails. The dashboard also blocks review if it cannot read a record.
 
 Release 0.8.0 additionally checks projection status, assignment and timestamps,
 committed alert fields and evidence creator/time. Opening a modern store never

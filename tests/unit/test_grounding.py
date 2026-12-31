@@ -203,3 +203,76 @@ def test_correction_prompt_names_the_problems():
     prompt = correction_prompt(r)
     assert "67" in prompt
     assert "reasonable grounds to suspect" in prompt.lower()
+
+
+@pytest.mark.parametrize("draft, valid", [
+    ("**Amount**: **912.45**. Distance: **78.31** km.", True),
+    ("The amount was **78.31**, distance **912.45** km.", False),
+    ("The amount was __78.31__, distance __912.45__ km.", False),
+    ("The transaction was **$64.20**, with an average of **$912.45**.", False),
+    ("The average purchase amount was **$64.20**.", True),
+    ("The amount was $848.25 above the mean.", True),
+    ("The amount was $848.25 below the mean.", False),
+    ("The purchase was 848.25 dollars lower than the average.", False),
+    ("The purchase fell short of the mean by $848.25.", False),
+    ("The average was $848.25 below the purchase.", True),
+    ("The average exceeded the transaction amount by $848.25.", False),
+    ("Distance from home: $78.31.", False),
+    ("Recorded 78.31 miles from home.", False),
+    ("Recorded 78.31 kilometers from home.", True),
+    ("The purchase was 78.31 times the average.", False),
+    ("**27** transactions in **24 hours** and **3** transactions in **7 days**.", False),
+    ("3 transactions over the past 24 hours and 27 in the last 7 days.", True),
+    ("24-hour transaction count: 27. 7-day transaction count: 3.", False),
+    ("Card 24h Transaction Velocity: 3. Card 7d Transaction Velocity: 27.", True),
+    ("Transaction category risk: 0.015. Model score: 98.68%.", True),
+    ("The model score is 78.31%.", False),
+    ("The model score is 0.015.", False),
+    ("The category risk score is 0.9868.", False),
+    ("A z-score of 0.9868.", False),
+    ("Model 2 (Geographic) score: 0.9999. Model 4 (Velocity) score: 1.", True),
+    ("Model 2 (Geographic) score: 0.9868.", False),
+    ("Model 4 score: 0.9999.", False),
+])
+def test_contextual_measurements(draft, valid):
+    txn = {**TXN, "amt": 912.45, "distance_km": 78.31, "card_mean_amt": 64.20, "txns_24h": 3}
+    report = check_narrative(draft, txn, *SCORES)
+    assert report.ok is valid, report.summary()
+
+
+def test_direction_reverses_when_purchase_is_smaller_than_mean():
+    txn = {**TXN, "amt": 25, "card_mean_amt": 100, "amt_z_card": -2}
+    for correct, incorrect in [
+        ("$75 below the average", "$75 above the average"),
+        ("75% below the mean", "75% above the mean"),
+        ("2 standard deviations below the mean", "2 standard deviations above the mean"),
+    ]:
+        assert check_narrative(correct, txn, *SCORES).ok
+        assert not check_narrative(incorrect, txn, *SCORES).ok
+
+
+@pytest.mark.parametrize("text", [
+    None, "", "I cannot help with this request.", "I'm unable to draft this report.",
+    "RGS has been reached. An STR must be filed.", "The RGS threshold has not been met.",
+    "This transaction meets the reasonable grounds to suspect threshold.",
+    "An STR should be filed.", "I recommend filing an STR.", "An STR has been submitted.",
+    "File an STR with FINTRAC.", "Filing is required.",
+])
+def test_invalid_output_does_not_pass_even_without_numbers(text):
+    assert not check(text).ok
+
+
+def test_complete_draft_requires_real_sections_without_decision_language():
+    body = ("**WHO**\nCardholder\n**WHAT**: Purchase\nWHEN: June 30, 2020\n"
+            "WHERE: Merchant\nWHY: Review the RGS threshold.\nHOW: Model alert")
+
+    def review(text):
+        return check_narrative(text, TXN, *SCORES, require_sections=True)
+
+    assert review(body).ok
+    for invalid in (
+        "WHO WHAT WHEN WHERE WHY HOW", body.replace("Purchase", ""),
+        body.replace("WHERE:", ""), body + "\n**RGS** is met.", body + "\nI cannot help.",
+    ):
+        assert not review(invalid).ok
+        assert review(invalid).draft_issues

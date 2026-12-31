@@ -75,7 +75,14 @@ internal roles; client-side visibility controls are never sufficient.
 The Bedrock request is now constructed from a strict allowlist. It excludes first and
 last name, gender, occupation, date of birth, street, city, province/state, postal
 code, customer coordinates, and merchant coordinates. The only card reference sent
-is a masked PAN. Narrative evidence also omits the customer name.
+is a masked PAN. The request also screens allowed text fields such as merchant
+and category for embedded card numbers and common credentials. Narrative
+evidence omits the customer name.
+
+Before each provider call, including a correction attempt, the drafting path
+checks the caller's permission, case status and version, transaction ID, model
+version and score. Saving evidence repeats the check. A draft that fails the
+grounding rules after retries is marked for quarantine.
 
 This is data minimization, not anonymization. Transaction identifiers, merchant
 information, timestamps, amounts, model signals, and a masked card reference may

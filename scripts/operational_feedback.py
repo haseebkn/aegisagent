@@ -17,8 +17,18 @@ from scripts.security import (
 )
 
 
-def _parse(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def _review_hours(events, disposition: str) -> float | None:
+    started = next((event for event in events if event.event_type == "review_started"), None)
+    decided = next((event for event in events if event.event_type == disposition), None)
+    if not started or not decided:
+        return None
+    try:
+        start = datetime.fromisoformat(started.occurred_at)
+        end = datetime.fromisoformat(decided.occurred_at)
+        hours = (end - start).total_seconds() / 3600
+    except (TypeError, ValueError):
+        return None
+    return hours if hours >= 0 else None
 
 
 def build_feedback_report(cases, histories, *, min_cohort_size: int = 5):
@@ -28,42 +38,35 @@ def build_feedback_report(cases, histories, *, min_cohort_size: int = 5):
     for case in cases:
         cohort = cohorts[case.model_version]
         cohort["cases"].append(case)
-        events = histories.get(case.case_id, [])
-        started = next((event for event in events if event.event_type == "review_started"), None)
-        decided = next(
-            (
-                event
-                for event in events
-                if event.event_type in {"rgs_reached", "rgs_not_reached"}
-            ),
-            None,
-        )
-        if started and decided:
-            hours = (_parse(decided.occurred_at) - _parse(started.occurred_at)).total_seconds() / 3600
-            cohort["review_hours"].append(max(hours, 0.0))
+        if case.status in {CaseStatus.RGS_REACHED.value, CaseStatus.RGS_NOT_REACHED.value}:
+            hours = _review_hours(histories.get(case.case_id, []), case.status)
+            if hours is not None:
+                cohort["review_hours"].append(hours)
 
     output = {}
     for version, values in sorted(cohorts.items()):
         items = values["cases"]
-        if len(items) < min_cohort_size:
+        reached = sum(case.status == CaseStatus.RGS_REACHED.value for case in items)
+        not_reached = sum(case.status == CaseStatus.RGS_NOT_REACHED.value for case in items)
+        terminal = reached + not_reached
+        # Open cases contribute to neither the rate nor the duration.
+        if terminal < min_cohort_size:
             output[version] = {
                 "case_count": len(items),
                 "suppressed": True,
                 "minimum_cohort_size": min_cohort_size,
             }
             continue
-        reached = sum(case.status == CaseStatus.RGS_REACHED.value for case in items)
-        not_reached = sum(case.status == CaseStatus.RGS_NOT_REACHED.value for case in items)
-        terminal = reached + not_reached
+        timings = values["review_hours"]
+        suppress_hours = len(timings) < min_cohort_size
         output[version] = {
             "case_count": len(items),
             "terminal_dispositions": terminal,
             "rgs_reached": reached,
             "rgs_not_reached": not_reached,
-            "rgs_reached_rate_among_terminal": reached / terminal if terminal else None,
-            "median_review_hours": median(values["review_hours"])
-            if values["review_hours"]
-            else None,
+            "rgs_reached_rate_among_terminal": reached / terminal,
+            "median_review_hours": None if suppress_hours else median(timings),
+            "review_hours_suppressed": suppress_hours,
             "suppressed": False,
         }
     return {

@@ -1,5 +1,6 @@
 import sys
 import os
+from hashlib import sha256
 import streamlit as st
 import pandas as pd
 from duckdb import Error as DuckDBError
@@ -27,7 +28,7 @@ from scripts.single_model import FAMILIES, CalibratedDetector
 from scripts.narrative_rendering import markdown_to_html
 from scripts.pii import mask_pan
 from scripts.privacy import safe_error_message
-from scripts.sar_agent import generate_sar_narrative, save_sar_report
+from scripts.sar_agent import DraftQuarantined, generate_sar_narrative, save_sar_report
 from scripts.security import (
     ALERT_INGESTOR,
     AuthMode,
@@ -549,14 +550,40 @@ if triggered:
     st.markdown("#### Human review case")
     case_store = load_case_store(CASE_DB_PATH)
     case_record = case_store.find_by_transaction(selected_txn["trans_num"], principal=security_principal)
+    if case_record is not None:
+        try:
+            case_record, history, evidence_rows = case_store.review_snapshot(
+                case_record.case_id, principal=security_principal
+            )
+        except CaseManagementError as exc:
+            st.error(f"Cannot load case for review: {exc}")
+            st.stop()
+
+    # Streamlit reruns the script before processing a button click. Bind every
+    # control to the exact alert, reviewer and case version previously displayed.
+    review_context = (
+        security_principal.organization_id, reviewer_id, reviewer_role,
+        selected_txn["trans_num"], model_version, round(meta_score, 12), round(float(threshold), 12),
+        case_record.case_id if case_record else None,
+    )
+    current_view = (review_context, case_record.version if case_record else None)
+    case_scope = sha256(json.dumps(current_view).encode()).hexdigest()
+    displayed_case = st.session_state.get("displayed_case")
+    if displayed_case != current_view:
+        for key in list(st.session_state):
+            if key.startswith("narrative"):
+                del st.session_state[key]
+        st.session_state.narrative = None
 
     if case_record is None:
+        st.session_state.displayed_case = current_view
         st.caption(
             "No case exists for this alert. Creating one records the score, threshold, "
             "model version, actor, and timestamp; it does not make an RGS determination."
         )
         if st.button(
             "Create Investigation Case",
+            key=f"create:{case_scope}",
             width="stretch",
         ):
             try:
@@ -585,13 +612,11 @@ if triggered:
     st.caption(f"Case version {case_record.version} · updated {case_record.updated_at}")
 
     with st.expander("Case event history"):
-        history = case_store.history(case_record.case_id, principal=security_principal)
         history_rows = [event_to_dict(event) for event in history]
         for row in history_rows:
             row["metadata"] = json.dumps(row["metadata"], sort_keys=True)
         st.dataframe(history_rows, width="stretch", hide_index=True)
 
-    evidence_rows = case_store.list_evidence(case_record.case_id, principal=security_principal)
     with st.expander(f"Evidence inventory ({len(evidence_rows)})"):
         if evidence_rows:
             st.dataframe(
@@ -613,24 +638,54 @@ if triggered:
             )
         else:
             st.caption("No evidence artifacts are linked to this case.")
-        if st.button("Verify Case & Evidence Integrity"):
+        if st.button("Verify Case & Evidence Integrity", key=f"verify:{case_scope}"):
             integrity = case_store.verify_integrity(case_record.case_id, principal=security_principal)
             if integrity["ok"]:
                 st.success(
-                    f"Verified {integrity['events_verified']} events and "
+                    f"Verified case version {integrity['case_version']} with "
+                    f"{integrity['events_verified']} events and "
                     f"{integrity['evidence_verified']} evidence artifacts. "
                     f"Chain head: `{integrity['chain_head']}`"
                 )
             else:
                 st.error("Integrity verification failed: " + "; ".join(integrity["issues"]))
 
+    if (
+        case_record.model_version != model_version
+        or abs(case_record.model_score - meta_score) > 1e-12
+        or abs(case_record.threshold - threshold) > 1e-12
+    ):
+        st.warning(
+            "This case records a different model result. Restore the recorded model, "
+            "score and threshold before taking any review action."
+        )
+        st.write(
+            f"Recorded model `{case_record.model_version}` · score {case_record.model_score} "
+            f"· threshold {case_record.threshold}"
+        )
+        st.write(f"Active model `{model_version}` · score {meta_score} · threshold {threshold}")
+        st.stop()
+
+    if displayed_case and displayed_case[0] == review_context and displayed_case != current_view:
+        st.warning(
+            f"The case changed from version {displayed_case[1]} to {current_view[1]}. "
+            "Review the updated history and evidence before submitting a new action."
+        )
+        if st.button("Review updated case", key=f"reload:{case_scope}"):
+            st.session_state.displayed_case = current_view
+            st.rerun()
+        st.stop()
+    st.session_state.displayed_case = current_view
+
     if case_record.status == CaseStatus.ALERT_OPEN.value:
         review_rationale = st.text_area(
             "Assignment rationale",
+            key=f"assignment:{case_scope}",
             placeholder="Document why this alert is being assigned for investigation (20+ characters).",
         )
         if st.button(
             "Assign to Me & Start Review",
+            key=f"assign:{case_scope}",
             width="stretch",
         ):
             try:
@@ -640,6 +695,7 @@ if triggered:
                     rationale=review_rationale,
                     expected_version=case_record.version,
                 )
+                st.session_state.pop("displayed_case", None)
                 st.rerun()
             except CaseManagementError as exc:
                 st.error(f"Review transition rejected: {exc}")
@@ -653,11 +709,14 @@ if triggered:
         with st.expander("Record authorized RGS disposition"):
             decision = st.radio(
                 "Disposition",
+                key=f"disposition:{case_scope}",
                 options=("RGS not reached", "RGS reached"),
+                index=None,
                 horizontal=True,
             )
             decision_rationale = st.text_area(
                 "Decision rationale",
+                key=f"decision:{case_scope}",
                 placeholder=(
                     "Document the facts and indicators supporting the human decision "
                     "(20+ characters)."
@@ -667,7 +726,10 @@ if triggered:
                 "Only an identity granted the authorized_rgs_reviewer permission can save "
                 "a disposition. The displayed identity comes from the local-only provider."
             )
-            if st.button("Save RGS Disposition", width="stretch"):
+            if st.button("Save RGS Disposition", key=f"decide:{case_scope}", width="stretch"):
+                if decision is None:
+                    st.error("Select a disposition before saving the decision.")
+                    st.stop()
                 try:
                     case_store.record_rgs_decision(
                         case_record.case_id,
@@ -676,6 +738,7 @@ if triggered:
                         rationale=decision_rationale,
                         expected_version=case_record.version,
                     )
+                    st.session_state.pop("displayed_case", None)
                     st.rerun()
                 except CaseManagementError as exc:
                     st.error(f"RGS disposition rejected: {exc}")
@@ -690,29 +753,12 @@ if triggered:
             st.success("Human review concluded with RGS not reached. No filing action was created.")
         st.stop()
     
-    if case_record.model_version != model_version or abs(case_record.model_score - meta_score) > 1e-12:
-        st.warning(
-            "This case records a different model result. Restore its recorded model version "
-            "before generating narrative evidence for this case."
-        )
-        st.stop()
-
-    # Store the narrative state in st.session_state to persist across button clicks/renders
-    if "narrative" not in st.session_state:
-        st.session_state.narrative = None
-    if "narrative_txn" not in st.session_state:
-        st.session_state.narrative_txn = None
-        
-    # If the transaction changes, clear the cached narrative
-    narrative_context = (selected_txn['trans_num'], model_version)
-    if st.session_state.narrative_txn != narrative_context:
-        st.session_state.narrative = None
-        st.session_state.narrative_txn = narrative_context
-        
     btn_col, status_col = st.columns([1, 3])
     
     with btn_col:
-        generate_btn = st.button("Generate Narrative Draft 🚀", width="stretch")
+        generate_btn = st.button(
+            "Generate Narrative Draft 🚀", key=f"generate:{case_scope}", width="stretch",
+        )
         
     with status_col:
         s3_bucket = os.environ.get("COMPLIANCE_S3_BUCKET")
@@ -724,26 +770,42 @@ if triggered:
                 "(`COMPLIANCE_S3_BUCKET` missing); local evidence remains hash-verifiable."
             )
             
+    draft_context = dict(
+        case_id=case_record.case_id,
+        model_version=model_version,
+        principal=security_principal,
+        expected_case_version=case_record.version,
+        case_store=case_store,
+    )
     if generate_btn:
+        st.session_state.pop("narrative", None)
         with st.spinner("Invoking narrative drafting assistant (AWS Bedrock / Claude)..."):
-            narrative = generate_sar_narrative(
-                selected_txn, p_m2_val, p_m3_val, p_m4_val, meta_score
-            )
-            if narrative:
-                st.session_state.narrative = narrative
-                st.success("Investigation narrative draft generated for human review.")
+            try:
+                draft = generate_sar_narrative(
+                    selected_txn, p_m2_val, p_m3_val, p_m4_val, meta_score, **draft_context,
+                )
+            except (CaseManagementError, ValueError) as exc:
+                st.error(f"Draft request rejected. {safe_error_message(exc)}")
             else:
-                st.error("Failed to generate a narrative draft. Please verify AWS credentials and Bedrock runtime access.")
-                
-    if st.session_state.narrative:
-        st.markdown("#### Preview 5W+H Investigation Narrative (Draft — Not Filed)")
-        
-        # Render narrative using the parsed HTML/Markdown layout cards
-        render_parsed_compliance_report(st.session_state.narrative)
-        
-        # Action button to save a draft artifact. This is not a FINTRAC submission.
-        st.write("")
-        if st.button("Validate & Save Draft 🔒"):
+                if draft is None:
+                    st.error("No draft generated. Verify AWS credentials and Bedrock runtime access.")
+                else:
+                    st.session_state.narrative = draft
+
+    draft = st.session_state.get("narrative")
+    if draft is not None:
+        if draft.report.ok:
+            if generate_btn:
+                st.success("Investigation narrative draft generated for human review.")
+            st.markdown("#### Preview 5W+H Investigation Narrative (Draft — Not Filed)")
+            render_parsed_compliance_report(draft.text)
+            save_label = "Validate & Save Draft 🔒"
+        else:
+            st.error("Draft rejected after retries. It can only be saved as quarantine evidence.")
+            st.text(draft.report.summary())
+            save_label = "Preserve Rejected Response in Quarantine"
+
+        if st.button(save_label, key=f"save:{case_scope}"):
             with st.spinner("Checking factual-grounding guardrails and saving the draft..."):
                 try:
                     file_path = save_sar_report(
@@ -752,14 +814,16 @@ if triggered:
                         p_m3_val,
                         p_m4_val,
                         meta_score,
-                        st.session_state.narrative,
-                        case_id=case_record.case_id,
-                        model_version=model_version,
-                        principal=security_principal,
-                        expected_case_version=case_record.version,
-                        case_store=case_store,
+                        draft.text,
+                        **draft_context,
                     )
-                    saved = case_store.list_evidence(case_record.case_id, principal=security_principal)[-1]
+                    st.session_state.pop("displayed_case", None)
+                    st.session_state.narrative = None
+                    saved = next(
+                        evidence for evidence in case_store.list_evidence(
+                            case_record.case_id, principal=security_principal,
+                        ) if evidence.local_path == file_path
+                    )
                     st.success(
                         f"Draft preserved and linked as `{saved.evidence_id}` at `{file_path}`. "
                         f"SHA-256: `{saved.sha256}`"
@@ -775,8 +839,12 @@ if triggered:
                             "The local evidence is linked, but remote archival is unverified: "
                             f"{saved.archive_receipt.get('error')}"
                         )
-                except ValueError as ve:
-                    st.error(f"Draft validation failed: {ve}")
+                except DraftQuarantined as exc:
+                    st.session_state.pop("displayed_case", None)
+                    st.session_state.narrative = None
+                    st.warning(f"Rejected response preserved in quarantine. {safe_error_message(exc)}")
+                except (CaseManagementError, ValueError) as exc:
+                    st.error(f"Draft validation failed. {safe_error_message(exc)}")
                 except Exception:
                     st.error(
                         "Failed to save the narrative draft. Review the protected server logs "

@@ -35,21 +35,14 @@ MONITORED = sorted(set(FEAT_M2) | set(FEAT_M3) | set(FEAT_M4))
 PSI_MODERATE = 0.10
 PSI_SIGNIFICANT = 0.25
 
-# Target encodings are prequential on training rows and full-training on scoring rows,
-# so comparing those columns directly measures the encoding CONSTRUCTION rather than
-# the data -- it reads as MODERATE drift on the full dataset and SIGNIFICANT on a small
-# fixture, in both cases while the means agree to three decimals.
-#
-# The mart therefore also emits a serving-equivalent column per encoding: the value a
-# row would receive at scoring time. Drift is measured on those, which is
-# apples-to-apples and lets every monitored feature stay under the gate. Excluding them
-# instead would have left three of the model's strongest features -- merchant_risk and
-# category_risk both rank above every input except amt -- unable to fail the gate, so a
-# broken encoding join would have passed silently. See docs/target-encoding.md.
+# Compare both windows with the same frozen training map. The stored interaction
+# also contains a prequential training risk, so rebuild it for monitoring only.
+# See docs/target-encoding.md.
 SERVING_EQUIVALENT = {
     "category_risk": "category_risk_serving",
     "state_risk": "state_risk_serving",
     "merchant_risk": "merchant_risk_serving",
+    "amt_x_catRisk": "amt * category_risk_serving",
 }
 
 
@@ -155,8 +148,7 @@ def main():
 
     con = duckdb.connect(str(DB_PATH), read_only=True)
     try:
-        # Alias the serving-equivalent column back to the feature name so the rest of
-        # the report reads naturally.
+        # Keep the model feature names in the report.
         cols = ", ".join(f"{SERVING_EQUIVALENT.get(f, f)} AS {f}" for f in MONITORED)
         ref = con.execute(
             f"SELECT {cols} FROM fct_fraud_features WHERE evaluation_role = '{args.reference}'").df()
@@ -178,7 +170,7 @@ def main():
     print(f"FEATURE DRIFT: reference='{args.reference}' ({len(ref):,} rows)  "
           f"vs current='{args.current}' ({len(cur):,} rows)")
     print("=" * 78)
-    print(f"Encodings compared on their serving-equivalent columns: "
+    print(f"Features compared with frozen encodings: "
           f"{', '.join(sorted(SERVING_EQUIVALENT))}")
     print("-" * 78)
     print(f"{'feature':<28} {'PSI':>8} {'KS':>7} {'ref mean':>12} {'cur mean':>12}  status")

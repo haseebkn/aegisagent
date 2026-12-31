@@ -1,8 +1,13 @@
 import hashlib
 import json
+import os
+import shutil
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -151,6 +156,79 @@ def test_compare_requires_permission_before_scoring(registered_pair):
         with pytest.raises(PermissionDenied):
             compare_and_record("v2", principal=governance_principal(INVESTIGATOR), **registered_pair)
         evaluate.assert_not_called()
+
+
+@pytest.mark.parametrize("family", ["ensemble", "xgboost", "model_4"])
+def test_deployment_preflight_uses_serving_contract(tmp_path, family):
+    from scripts.single_model import CalibratedDetector, fit_platt
+
+    # Windows' system bash is a WSL launcher. Use Git Bash for native Python.
+    bash = shutil.which("bash")
+    if os.name == "nt":
+        git = shutil.which("git")
+        bash = Path(git).parents[1] / "bin" / "bash.exe" if git else None
+        if not bash or not bash.is_file():
+            pytest.skip("Deployment preflight requires Git Bash on Windows")
+    repo = Path(__file__).resolve().parents[2]
+    shutil.copy(repo / "deploy.sh", tmp_path)
+    shutil.copytree(repo / "scripts", tmp_path / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+    root = tmp_path / "models_artifacts"
+    root.mkdir()
+    if family == "ensemble":
+        artifact_version(root, "v1", "champion")
+    else:
+        directory = root / "v1"
+        directory.mkdir()
+        estimator = DummyClassifier().fit(np.zeros((2, len(FEAT_M4))), [0, 1])
+        detector = CalibratedDetector(family, estimator, fit_platt([.1, .8], [0, 1]))
+        joblib.dump(detector, directory / "detector.joblib")
+        (directory / "meta_threshold.txt").write_text("0.5")
+        (directory / "training_metrics.json").write_text("{}")
+    register_version("v1", bootstrap_champion=True, artifacts_dir=root, registry_path=root / "registry.json")
+    env = os.environ.copy()
+    env.pop("MODELS_ARTIFACTS_DIR", None)
+    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
+    result = subprocess.run(
+        [bash, "deploy.sh", "--check"], cwd=tmp_path, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Local artifact preflight passed" in result.stdout
+
+
+@pytest.mark.parametrize("change", ["is_fraud = NOT is_fraud", "amt = amt + 0.5"])
+def test_promotion_requires_current_holdout(tmp_path, registered_pair, change):
+    principal = governance_principal()
+    comparison = dict(registered_pair, principal=principal, bootstrap_samples=100)
+    promotion = dict(
+        registered_pair, principal=principal, report_path=tmp_path / "v2" / "promotion_report.json",
+        rationale="Promote only on current development evidence.",
+    )
+    old = compare_and_record("v2", **comparison)
+    assert old["eligible"]
+    registry = registered_pair["registry_path"].read_bytes()
+    with duckdb.connect(str(model_registry.DB_PATH)) as con:
+        con.execute(f"UPDATE fct_fraud_features SET {change}")
+    with pytest.raises(RegistryError, match="Development holdout changed"):
+        promote_candidate("v2", **promotion)
+    assert registered_pair["registry_path"].read_bytes() == registry
+    assert (tmp_path / "latest_version.txt").read_text() == "v1"
+
+    fresh = compare_and_record("v2", **comparison)
+    assert fresh["evaluation_data_sha256"] != old["evaluation_data_sha256"]
+    assert promote_candidate("v2", **promotion)["champion"] == "v2"
+
+
+def test_promotion_fails_closed_when_holdout_is_unavailable(tmp_path, registered_pair):
+    principal = governance_principal()
+    compare_and_record("v2", principal=principal, bootstrap_samples=100, **registered_pair)
+    with pytest.raises(RegistryError, match="Development holdout cannot be verified"):
+        promote_candidate(
+            "v2", principal=principal, report_path=tmp_path / "v2" / "promotion_report.json",
+            rationale="Fail when the database is unavailable.",
+            db_path=tmp_path / "absent.duckdb", **registered_pair,
+        )
+    assert load_registry(registered_pair["registry_path"])["champion"] == "v1"
+    assert (tmp_path / "latest_version.txt").read_text() == "v1"
 
 
 def test_benchmark_and_single_model_promotion_and_rollback(tmp_path, registered_pair):
@@ -620,3 +698,32 @@ def test_feedback_is_aggregate_and_explicitly_not_training_ground_truth():
     rendered = json.dumps(report)
     assert "txn-" not in rendered
     assert "case_id" not in rendered
+
+
+def test_open_cases_do_not_expose_one_completed_review():
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    cases = [case(str(i), "v1", "under_review") for i in range(4)]
+    cases.append(case("4", "v1", "rgs_reached"))
+    histories = {"4": [event("4", "review_started", start),
+                       event("4", "rgs_reached", start + timedelta(hours=3))]}
+    assert build_feedback_report(cases, histories)["models"]["v1"] == {
+        "case_count": 5, "minimum_cohort_size": 5, "suppressed": True,
+    }
+
+
+def test_review_duration_needs_enough_valid_matching_timings():
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    cases = [case(str(i), "v1", "rgs_reached") for i in range(5)]
+    histories = {
+        item.case_id: [event(item.case_id, "review_started", start),
+                       event(item.case_id, "rgs_reached", start + timedelta(hours=3))]
+        for item in cases
+    }
+    histories["1"].pop()
+    histories["2"][1] = replace(histories["2"][1], occurred_at="invalid")
+    histories["3"][1] = event("3", "rgs_reached", start - timedelta(hours=1))
+    histories["4"][1] = event("4", "rgs_not_reached", start)
+    model = build_feedback_report(cases, histories, min_cohort_size=2)["models"]["v1"]
+    assert model["terminal_dispositions"] == 5
+    assert model["rgs_reached_rate_among_terminal"] == 1.0
+    assert model["review_hours_suppressed"] and model["median_review_hours"] is None

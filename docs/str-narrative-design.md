@@ -74,8 +74,19 @@ Bedrock request and when preparing new draft metadata. The source merchant key
 stays intact for joins and scoring. The prompt instructs the model to use the
 merchant name for identification only.
 
+The dashboard, command line and optional pipeline verifier pass the case ID,
+displayed case version, model version and reviewer context into generation.
+Before each provider request, including retries, the application verifies that
+the reviewer can attach evidence, that the case is under review and still has
+that version, and that the transaction, model version and alert score match it.
+The verifier creates a disposable case before making its optional request.
+Generation uses an allowlist, masks the card number, and screens free text for
+card numbers and known credential formats. This includes merchant and category
+values, the transaction reference and any rejected text sent back for correction.
+
 `scripts/grounding.py` returns a `GroundingReport` with the quantities it could
-trace, the ones it could not, and any claims about unavailable information.
+trace, the ones it could not, claims about unavailable information and draft
+validation issues.
 
 1. **References.** The checker separates exact transaction references and merchant
    names from quantities. It flags mismatched Sparkov or fixture references and
@@ -90,17 +101,26 @@ trace, the ones it could not, and any claims about unavailable information.
    suffix, scores and percentages, and selected calculations such as the ratio of
    amount to card mean. The checker accepts explicit roundings, including the
    six-decimal category risk shown in the prompt. It compares those values exactly.
-   It skips statutory citations, list numbering and named time windows.
+   It skips statutory citations and list numbering. It preserves named time
+   windows as labels for the corresponding counts. Common Markdown emphasis
+   and inline code markers are removed for checking.
    A kilometre value must match the distance from home. Common purchase and
    average labels tie figures to the transaction amount or card mean, respectively.
-   The checker also recognizes dollar differences such as “$20 above the mean”.
+   The checker also tests the direction of differences such as “$20 above the
+   mean” and distinguishes category risk, component scores and the alert score.
    For these measurements it checks rounding at the precision printed in the draft.
 4. **Unsupported claims.** Patterns flag references to prior transactions, travel
    times, device or IP telemetry, linked accounts, KYC records, case history and
    customer contact. The checker does not grade hedging.
+5. **Draft validity.** Generation and saving require six nonempty sections in
+   WHO, WHAT, WHEN, WHERE, WHY, HOW order. Patterns flag common refusals,
+   declarations that the RGS threshold was reached or missed, and filing
+   instructions or claims of submission. A reviewer still makes all decisions.
 
-Generation requests corrections up to three times. On save, the application
-checks the draft again and links the result to the active case as content-addressed
+Generation requests corrections up to three times. A final failure appears as
+a rejection in the dashboard, with an option to preserve the response in
+quarantine. On save, the application checks authorization and draft validity
+again and links the result to the active case as content-addressed
 `narrative_draft` or `narrative_quarantine` evidence. A failed check raises an error
 after preserving the rejected text and verdict. See [evidence integrity](evidence-integrity.md).
 
@@ -112,7 +132,9 @@ from historical drafts. They also check that a wrong date, an incorrect AM/PM
 period or an invented amount next to a valid reference fails review.
 For a $912.45 purchase made 78.31 km from home, “a $78.31 purchase 912.45 km
 from home” fails both checks even though the payload contains both numbers.
-Tests cover correction requests during generation and quarantine on save.
+Tests also cover emphasized figures, reversing the direction of a difference,
+swapped daily and weekly counts, stale authorizations, redaction on retries,
+refusals and quarantine on save. Provider responses in tests are simulated.
 
 ---
 
