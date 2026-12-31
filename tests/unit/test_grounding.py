@@ -34,6 +34,51 @@ def test_payload_figures_are_grounded():
     assert len(r.grounded) >= 2
 
 
+@pytest.mark.parametrize("draft", [
+    "The purchase of $993.55 occurred 39.93 km from home, against a 90-day average of $64.42.",
+    "A $993.55 purchase was 39.9 kilometres away. The card mean was $64.42.",
+    "Amount: $993.55. Distance from home: 39.93km. Card Mean Transaction: $64.42.",
+    "The amount was $929.13 above the mean.",
+    "The purchase exceeded the card mean by $929.13.",
+    "The amount was 8.64 standard deviations above the mean.",
+    "The $64.42 average was exceeded by a $993.55 transaction.",
+    "$993.55 was the purchase amount. $64.42 was the average.",
+])
+def test_money_and_distance_in_context(draft):
+    report = check(draft)
+    assert report.ok, report.summary()
+
+
+@pytest.mark.parametrize("draft, misplaced", [
+    ("The purchase of $39.93 occurred 993.55 km from home.", ["$39.93", "993.55"]),
+    ("The purchase of $64.42 exceeded the 90-day average of $993.55.", ["$64.42", "$993.55"]),
+    ("The cardholder spent $39.93.", ["$39.93"]),
+    ("Amount: 39.93. Distance from home: 993.55.", ["39.93", "993.55"]),
+    ("A $64.42 purchase was 993.55 kilometers away.", ["$64.42", "993.55"]),
+    ("The 90-day mean transaction amount was $993.55.", ["$993.55"]),
+    ("Recorded 64.42km away.", ["64.42"]),
+    ("The merchant was 6 km away.", ["6"]),
+    ("The figure was $39.93.", ["$39.93"]),
+    ("The transaction was CAD 39.93.", ["39.93"]),
+    ("$64.42 was the purchase amount. $993.55 was the average.", ["$64.42", "$993.55"]),
+    ("The amount was $993.55 above the mean.", ["$993.55"]),
+])
+def test_real_figures_used_for_the_wrong_measurement_fail(draft, misplaced):
+    report = check(draft)
+    assert not report.ok
+    assert report.ungrounded == misplaced
+
+
+def test_matching_values_are_valid_but_missing_fields_and_precision_collisions_fail():
+    txn = {**TXN, "amt": 39.93}
+    assert check_narrative("A $39.93 purchase 39.93km away.", txn, *SCORES).ok
+    txn["distance_km"] = 39.934
+    assert check_narrative("39.93 km away.", txn, *SCORES).ok
+    assert not check_narrative("40.00 km away.", {**txn, "amt": 40}, *SCORES).ok
+    del txn["distance_km"]
+    assert not check_narrative("39.93 km away.", txn, *SCORES).ok
+
+
 def test_derived_ratio_is_grounded():
     # 993.55 / 64.42 = 15.42x, and 1442% above the mean. Both are legitimate.
     r = check("The amount is 15.42 times the cardholder mean, 1442% above it.")

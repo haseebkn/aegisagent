@@ -96,6 +96,25 @@ def test_bedrock_uses_clean_merchant_and_accepts_its_own_prompt_facts_first_try(
     assert txn["merchant"] == "fraud_Merchant_12"
 
 
+def test_bedrock_retries_when_amount_and_distance_are_swapped():
+    requests = []
+    drafts = iter(["Purchase of $4.00 at 100 km.", "Purchase of $100.00 at 4 km."])
+
+    class DraftClient:
+        def invoke_model(self, *, modelId, body):
+            requests.append(json.loads(body))
+            response = {"content": [{"text": next(drafts)}]}
+            return {"body": io.BytesIO(json.dumps(response).encode())}
+
+    result = sar_agent.generate_sar_narrative(
+        sensitive_transaction(), None, None, None, 0.75, client=DraftClient()
+    )
+    assert result == "Purchase of $100.00 at 4 km."
+    assert len(requests) == 2
+    feedback = requests[1]["messages"][-1]["content"][0]["text"]
+    assert "$4.00" in feedback and "distance" in feedback.lower()
+
+
 def test_single_model_prompt_only_includes_the_calibrated_score(monkeypatch):
     client = CapturingBedrockClient()
     monkeypatch.setattr(

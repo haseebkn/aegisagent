@@ -91,6 +91,10 @@ trace, the ones it could not, and any claims about unavailable information.
    amount to card mean. The checker accepts explicit roundings, including the
    six-decimal category risk shown in the prompt. It compares those values exactly.
    It skips statutory citations, list numbering and named time windows.
+   A kilometre value must match the distance from home. Common purchase and
+   average labels tie figures to the transaction amount or card mean, respectively.
+   The checker also recognizes dollar differences such as “$20 above the mean”.
+   For these measurements it checks rounding at the precision printed in the draft.
 4. **Unsupported claims.** Patterns flag references to prior transactions, travel
    times, device or IP telemetry, linked accounts, KYC records, case history and
    customer contact. The checker does not grade hedging.
@@ -106,14 +110,18 @@ The regression tests cover a captured Bedrock request, saved case evidence,
 merchant names containing digits, transaction hashes, and natural date wording
 from historical drafts. They also check that a wrong date, an incorrect AM/PM
 period or an invented amount next to a valid reference fails review.
+For a $912.45 purchase made 78.31 km from home, “a $78.31 purchase 912.45 km
+from home” fails both checks even though the payload contains both numbers.
+Tests cover correction requests during generation and quarantine on save.
 
 ---
 
 ## Known limits
 
-- **Numeric grounding is necessary, not sufficient.** A narrative can use only real
-  figures and still draw an unsupported inference from them. Detecting that needs
-  claim-level entailment checking, which this does not attempt.
+- **Field matching depends on wording.** The checker uses nearby labels and
+  units. Ambiguous amounts can match either monetary field, and figures without
+  recognized context fall back to the general list of allowed values. Reviewers
+  still need to check the meaning of each claim and any conclusions drawn from it.
 - **The unavailable-claims list is enumerated, not learned.** It catches the failure
   modes observed so far. A new phrasing will pass until the pattern is added.
 - **Date coverage is limited.** Use an ISO date or spell out the month. The checker

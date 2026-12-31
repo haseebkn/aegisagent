@@ -349,13 +349,18 @@ def test_evidence_uses_the_same_merchant_and_facts_as_generation(active_case):
     assert store.verify_integrity(case.case_id)["ok"]
 
 
-def test_reintroduced_merchant_marker_is_preserved_only_as_quarantine(active_case):
+@pytest.mark.parametrize("facts, draft, reason", [
+    ({"merchant": "fraud_Merchant_12"},
+     'The merchant name prefix "fraud_" indicates elevated risk.', "dataset marker"),
+    ({"amt": 912.45, "distance_km": 78.31},
+     "The purchase of $78.31 occurred 912.45 km from home.", "ungrounded"),
+])
+def test_invalid_draft_is_preserved_only_as_quarantine(active_case, facts, draft, reason):
     store, case, evidence_store = active_case
-    with pytest.raises(ValueError, match="dataset marker"):
+    with pytest.raises(ValueError, match=reason):
         sar_agent.save_sar_report(
-            {"trans_num": case.trans_num, "merchant": "fraud_Merchant_12"},
-            0.1, 0.2, 0.3, case.model_score,
-            'The merchant name prefix "fraud_" indicates elevated risk.',
+            {"trans_num": case.trans_num, **facts},
+            0.1, 0.2, 0.3, case.model_score, draft,
             case_id=case.case_id, model_version=case.model_version,
             actor="investigator-17", actor_role=ReviewerRole.INVESTIGATOR,
             expected_case_version=case.version, case_store=store, evidence_store=evidence_store,

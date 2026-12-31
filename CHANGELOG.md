@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Check purchase amounts, card averages and distances against their labels
+  and units in narrative drafts. Request corrections for misplaced figures
+  and quarantine drafts that still fail review on save.
+- Add the MIT license and move detailed setup and analysis instructions
+  into the technical reference.
 - Initialize the case database at API startup and reuse the store across
   dashboard reruns. Keep identities request-scoped and readiness checks read-only.
 - Limit Brier-score deterioration to the smaller of 5% of the champion score

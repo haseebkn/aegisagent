@@ -27,6 +27,20 @@ from scripts.privacy import narrative_merchant
 # Quantities in prose: 1,234.56 / $7,500.00 / 84.8% / -85.7476
 _NUMBER_RE = re.compile(r"-?\$?\d+(?:,\d{3})*(?:\.\d+)?%?")
 
+# Match labels immediately next to a quantity. A nearby label in another clause
+# must not change the meaning of a figure, especially in comparisons.
+_LINK = r"\b(?:\s+(?:is|was|of|for|at|totalled|totaled))?[\s:=]*$"
+_DISTANCE = re.compile(r"\bdistance(?: from home)?" + _LINK, re.I)
+_KILOMETRES = re.compile(r"\s*(?:kms?|kilomet(?:er|re)s?)\b", re.I)
+_MEAN = re.compile(
+    r"\b(?:mean|average)(?:\s+(?:card|transaction|purchase|amount|value|spend|size)){0,3}"
+    + _LINK, re.I,
+)
+_PURCHASE = re.compile(r"\b(?:purchase|transaction|amount|spent|paid|charge)" + _LINK, re.I)
+_CURRENCY = re.compile(r"(?:\b(?:USD|CAD)|\$)\s*$", re.I)
+_NON_MONETARY = re.compile(r"\s*(?:times\b|[x×]|transactions?\b|standard deviations?\b)", re.I)
+_DIFFERENCE = re.compile(r"\s+(?:above|below|more than|less than|higher than|lower than)\b", re.I)
+
 # Sparkov transaction hashes and the IDs used by the fixture generator.
 _REFERENCE_RE = re.compile(r"\b(?:[a-f0-9]{32}|[te]\d{8}|Merchant_\d+)\b", re.IGNORECASE)
 
@@ -55,7 +69,8 @@ _TIME_RE = re.compile(
 # frameworks this report is built on (24h, 7d, 5W+H). Matching these against the
 # payload would produce noise, not signal.
 _STRUCTURAL_PATTERN = re.compile(
-    r"(?m)^\s*\d+[.)]\s+|\b(?:24\s*[- ]?\s*h(?:our)?s?|7\s*[- ]?\s*d(?:ay)?s?|5W\+H|model\s+[234])\b",
+    r"(?m)^\s*\d+[.)]\s+|\b(?:24\s*[- ]?\s*h(?:our)?s?|"
+    r"(?:7|90)\s*[- ]?\s*d(?:ay)?s?|5W\+H|model\s+[234])\b",
     re.IGNORECASE,
 )
 
@@ -165,6 +180,41 @@ def allowed_values(txn, p_m2, p_m3, p_m4, meta_score):
     return vals
 
 
+def _matches_measurement(match, value, txn):
+    """Constrain the general allowlist when a unit or label identifies a field."""
+    token = match[0]
+    before = match.string[max(0, match.start() - 80):match.start()]
+    after = match.string[match.end():match.end() + 48]
+    currency = _CURRENCY.search(before)
+    money = "$" in token or currency is not None or bool(re.match(r"\s*(?:dollars?|CAD|USD)\b", after, re.I))
+    if currency:
+        before = before[:currency.start()]
+
+    # A rounded whole kilometre can be valid where the same figure printed
+    # to two decimal places would claim more precision than the source allows.
+    places = len(token.partition(".")[2])
+
+    def matches(source):
+        return source is not None and value == round(float(source), places)
+
+    if _KILOMETRES.match(after) or _DISTANCE.search(before):
+        return not money and not token.endswith("%") and matches(txn.get("distance_km"))
+    if token.endswith("%") or (not money and _NON_MONETARY.match(after)):
+        return True  # Percentages, ratios and counts use the general allowlist.
+
+    amount, mean = txn.get("amt"), txn.get("card_mean_amt")
+    if money and (_DIFFERENCE.match(after) or re.search(r"\b(?:by|difference of)\s*$", before, re.I)):
+        return amount is not None and mean is not None and matches(abs(float(amount) - float(mean)))
+    label = re.sub(r"^\s+(?:is|was)\s+(?:the\s+)?", " ", after, flags=re.I)
+    if _MEAN.search(before) or re.match(r"\s+(?:mean|average)\b", label, re.I):
+        return matches(mean)
+    if _PURCHASE.search(before) or re.match(r"\s+(?:purchase|transaction|charge|spent|paid)\b", label, re.I):
+        return matches(amount)
+    if money:
+        return matches(amount) or matches(mean)
+    return True
+
+
 def _check_references(text, txn, report):
     # Remove only complete, literal references. A digit inside a name must not
     # become an allowed quantity elsewhere, and figures like 765km still count.
@@ -245,13 +295,14 @@ def check_narrative(narrative, txn, p_m2, p_m3, p_m4, meta_score):
         scrubbed = pattern.sub(" ", scrubbed)
     scrubbed = _STRUCTURAL_PATTERN.sub(" ", scrubbed)
 
-    for token in _NUMBER_RE.findall(scrubbed):
+    for match in _NUMBER_RE.finditer(scrubbed):
+        token = match[0]
         value = _parse(token)
         if value is None:
             continue
         # The allowlist already includes the permitted rounded values. A tolerance
         # of 1e-6 would also admit a different last digit of a six-place risk.
-        if value in allowed:
+        if value in allowed and _matches_measurement(match, value, txn):
             report.grounded.append(token)
         else:
             report.ungrounded.append(token)
@@ -269,9 +320,9 @@ def correction_prompt(report):
     lines = ["The previous narrative failed factual grounding review. Correct it."]
     if report.ungrounded:
         lines.append(
-            "These quantities do not appear in, and cannot be derived from, the "
-            f"transaction payload you were given: {', '.join(report.ungrounded[:10])}. "
-            "Remove them or replace them with figures from the payload. Do not compute "
+            f"Check these quantities against the supplied facts: {', '.join(report.ungrounded[:10])}. "
+            "Match each figure to its field and unit. Keep the purchase amount, card mean "
+            "and distance in kilometres distinct. Remove unsupported figures. Do not compute "
             "comparisons between measurements taken over different time windows.")
     if report.unavailable_claims:
         for phrase, reason in report.unavailable_claims[:5]:
